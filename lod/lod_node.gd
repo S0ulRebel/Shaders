@@ -29,19 +29,26 @@ static func child_bounds(parent: AABB, index: int) -> AABB:
 ## Splits or merges this cube and its children for a camera at [param point].
 ## A cube splits when the closest point of the cube is nearer to the camera than
 ## [param k] × its edge length.
-func update(point: Vector3, k: float, max_depth: int) -> void:
+## Returns true if this cube or any descendant actually split or merged.
+func update(point: Vector3, k: float, max_depth: int) -> bool:
 	var edge := bounds.size.x
 	var closest := point.clamp(bounds.position, bounds.end)
 	var distance := point.distance_to(closest)
+	var changed := false
 
 	if children.is_empty() and depth < max_depth and distance < k * edge:
 		for index in 8:
 			children.append(LodNode.new(child_bounds(bounds, index), depth + 1))
+		changed = true
 	elif not children.is_empty() and distance > k * edge * MERGE_FACTOR:
 		children.clear()
+		changed = true
 
 	for child in children:
-		child.update(point, k, max_depth)
+		if child.update(point, k, max_depth):
+			changed = true
+
+	return changed
 
 
 ## Appends every cube without children to [param out].

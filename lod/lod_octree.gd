@@ -2,8 +2,8 @@
 class_name LodOctree
 extends Node
 ## Level-of-detail octree over the whole world.
-## Rebuilds its leaves each time [member camera_tracker] reports that the camera moved,
-## then emits [signal leaves_changed].
+## Rebuilds its leaves each time [member camera_tracker] reports that the camera moved
+## and the tree topology actually changed, then emits [signal leaves_changed].
 
 signal leaves_changed(leaves: Array[LodNode])
 
@@ -48,7 +48,8 @@ func _get_configuration_warnings() -> PackedStringArray:
 
 
 func _on_camera_tracker_moved(camera_position: Vector3) -> void:
-	_root.update(camera_position, k, max_depth)
+	if not _root.update(camera_position, k, max_depth):
+		return  # No split or merge: keep the cached leaves and stay quiet.
 	_leaves.clear()
 	_root.collect_leaves(_leaves)
 	leaves_changed.emit(_leaves)
