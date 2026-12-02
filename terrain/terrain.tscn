@@ -1,0 +1,26 @@
+[gd_scene format=3]
+
+[ext_resource type="Shader" uid="uid://bh12kh777obo7" path="res://terrain/heightmap.gdshader" id="1_b0j75"]
+[ext_resource type="Texture2D" uid="uid://mdra7pe0ej8c" path="res://terrain/heightmap.res" id="2_oqplg"]
+[ext_resource type="Resource" uid="uid://tb4lj0q771aj" path="res://shared/world_settings.tres" id="3_wset"]
+[ext_resource type="Script" uid="uid://c434uxpo8xjeu" path="res://terrain/heightmap_builder.gd" id="4_hmbld"]
+
+[sub_resource type="ShaderMaterial" id="ShaderMaterial_unmtw"]
+render_priority = 0
+shader = ExtResource("1_b0j75")
+shader_parameter/height_tex = ExtResource("2_oqplg")
+shader_parameter/world_size = 4096.0
+
+[sub_resource type="PlaneMesh" id="PlaneMesh_37lc1"]
+size = Vector2(4096, 4096)
+
+[node name="Terrain" type="Node3D"]
+
+[node name="HeightmapPlane" type="MeshInstance3D" parent="."]
+material_override = SubResource("ShaderMaterial_unmtw")
+mesh = SubResource("PlaneMesh_37lc1")
+
+[node name="HeightmapBuilder" type="Node" parent="." node_paths=PackedStringArray("plane")]
+script = ExtResource("4_hmbld")
+plane = NodePath("../HeightmapPlane")
+world = ExtResource("3_wset")

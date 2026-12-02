@@ -1,0 +1,100 @@
+@tool
+class_name LeafMesher
+extends RefCounted
+## Runs marching cubes for one octree leaf and returns its triangle points.
+## Safe to run on a worker thread: it touches no nodes and creates no GPU resources.
+
+## Returns the triangle points of the surface inside [param bounds], three per triangle.
+## The list is empty when the surface does not pass through this cube.
+## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
+## the same count, so big leaves get big triangles and small leaves get small ones.
+static func build(bounds: AABB, cells: int) -> PackedVector3Array:
+	if _is_too_far_from_surface(bounds):
+		return PackedVector3Array()
+
+	var values := _sample_grid(bounds, cells)
+	var cell_size := bounds.size.x / cells
+	var points := cells + 1
+	var layer_stride := points * points
+	var corner_sample_offsets := PackedInt32Array([
+		0,
+		1,
+		1 + layer_stride,
+		layer_stride,
+		points,
+		points + 1,
+		points + 1 + layer_stride,
+		points + layer_stride,
+	])
+	var vertices := PackedVector3Array()
+	var corner_points: Array[Vector3] = []
+	corner_points.resize(8)
+	var corner_values := PackedFloat32Array()
+	corner_values.resize(8)
+
+	for z in cells:
+		for y in cells:
+			for x in cells:
+				# Classify corners using flat-array offsets first. Empty/full cells need no
+				# Vector3 construction or edge lookup.
+				var case_index := 0
+				var sample_index := x + y * points + z * layer_stride
+				for corner in 8:
+					if values[sample_index + corner_sample_offsets[corner]] < 0.0:
+						case_index |= 1 << corner
+				if case_index == 0 or case_index == 255:
+					continue
+
+				# Only crossing cells need corner positions and interpolation values.
+				for corner in 8:
+					var grid_point: Vector3i = Vector3i(x, y, z) + MarchingCubesTables.CORNERS[corner]
+					corner_points[corner] = bounds.position + Vector3(grid_point) * cell_size
+					corner_values[corner] = values[sample_index + corner_sample_offsets[corner]]
+
+				# The table row says which edges get a triangle corner. -1 ends the row.
+				var edges: Array = MarchingCubesTables.TRI_TABLE[case_index]
+				var i := 0
+				while edges[i] != -1:
+					var edge: Array = MarchingCubesTables.EDGES[edges[i]]
+					vertices.append(_point_on_edge(
+						corner_points[edge[0]], corner_points[edge[1]],
+						corner_values[edge[0]], corner_values[edge[1]]))
+					i += 1
+
+	return vertices
+
+
+## True when the surface is too far away to pass through the cube, so the cube can be skipped.
+## The SDF tells how far the surface is from the cube's centre. If that is further than
+## the cube's corners are from its centre, the surface cannot be inside the cube.
+static func _is_too_far_from_surface(bounds: AABB) -> bool:
+	var half_diagonal := bounds.size.length() * 0.5
+	return absf(TerrainSdf.sample(bounds.get_center())) > half_diagonal
+
+
+## Asks the SDF at every grid point of the leaf: ([param cells] + 1) points along each edge.
+static func _sample_grid(bounds: AABB, cells: int) -> PackedFloat32Array:
+	var points := cells + 1
+	var cell_size := bounds.size.x / cells
+	var values := PackedFloat32Array()
+	values.resize(points * points * points)
+	for z in points:
+		for y in points:
+			for x in points:
+				var point := bounds.position + Vector3(x, y, z) * cell_size
+				values[_index(Vector3i(x, y, z), cells)] = TerrainSdf.sample(point)
+	return values
+
+
+## Position of a grid point in the flat values array of a leaf with [param cells] cells per edge.
+static func _index(grid_point: Vector3i, cells: int) -> int:
+	var points := cells + 1
+	return grid_point.x + grid_point.y * points + grid_point.z * points * points
+
+
+## Where the surface crosses the edge from [param a] to [param b].
+## [param value_a] and [param value_b] are the SDF values at the two ends:
+## one is negative, the other is not.
+static func _point_on_edge(a: Vector3, b: Vector3, value_a: float, value_b: float) -> Vector3:
+	var t := value_a / (value_a - value_b)
+	return a + (b - a) * t

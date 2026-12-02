@@ -1,0 +1,7 @@
+[gd_resource type="Resource" script_class="WorldSettings" format=3 uid="uid://tb4lj0q771aj"]
+
+[ext_resource type="Script" uid="uid://yltgmqgn481c" path="res://shared/world_settings.gd" id="1_tr11n"]
+
+[resource]
+script = ExtResource("1_tr11n")
+metadata/_custom_type_script = "uid://yltgmqgn481c"

@@ -1,0 +1,48 @@
+@tool
+class_name LeafMeshJob
+extends RefCounted
+## Builds a batch of octree leaves on one worker thread.
+## Each job owns a fixed bounds snapshot and writes only to its own result arrays.
+
+## Leaves this batch was created for. Read by the main thread after [method finish].
+var leaves: Array[LodNode] = []
+
+## Triangle points for each leaf, in the same order as [member leaves].
+var vertices_by_leaf: Array[PackedVector3Array] = []
+
+## Generation helps the builder discard results from an outdated settings rebuild.
+var generation: int
+
+var _bounds_by_leaf: Array[AABB] = []
+var _cells: int
+var _task_id := -1
+
+
+func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int) -> void:
+	leaves = batch_leaves.duplicate()
+	_cells = cells
+	generation = job_generation
+	for leaf in leaves:
+		_bounds_by_leaf.append(leaf.bounds)
+		vertices_by_leaf.append(PackedVector3Array())
+
+
+## Starts the batch on a worker thread.
+func start() -> void:
+	_task_id = WorkerThreadPool.add_task(_run)
+
+
+## True when the worker thread has finished the batch.
+func is_done() -> bool:
+	return WorkerThreadPool.is_task_completed(_task_id)
+
+
+## Waits until the worker thread is done and lets Godot free the task.
+func finish() -> void:
+	WorkerThreadPool.wait_for_task_completion(_task_id)
+
+
+## Runs on a worker thread: touches no nodes and creates no GPU resources.
+func _run() -> void:
+	for index in _bounds_by_leaf.size():
+		vertices_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells)

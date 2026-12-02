@@ -1,0 +1,38 @@
+[gd_scene format=3 uid="uid://82el6jl0688b"]
+
+[ext_resource type="PackedScene" path="res://terrain/terrain.tscn" id="1_terrn"]
+[ext_resource type="Script" uid="uid://chdfn3naohkht" path="res://camera/camera_tracker.gd" id="3_tw12r"]
+[ext_resource type="Script" uid="uid://bj50l4qiy8ffd" path="res://lod/lod_octree.gd" id="4_tw12r"]
+[ext_resource type="Resource" uid="uid://tb4lj0q771aj" path="res://shared/world_settings.tres" id="5_xqm8g"]
+[ext_resource type="Script" uid="uid://d327usuruhm60" path="res://terrain/terrain_mesh_view.gd" id="6_hx6qw"]
+[ext_resource type="Script" uid="uid://dioimtrunm57t" path="res://lod/octree_debug_view.gd" id="6_xqm8g"]
+[ext_resource type="Script" uid="uid://bgeh7kidqpca3" path="res://terrain/terrain_mesh_builder.gd" id="7_riu67"]
+
+[node name="World" type="Node3D" unique_id=1052600401]
+
+[node name="Terrain" parent="." unique_id=1746951378 instance=ExtResource("1_terrn")]
+visible = false
+
+[node name="Camera3D" type="Camera3D" parent="." unique_id=908826764]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -24.221802, 73.11685, 219.31708)
+
+[node name="CameraTracker" type="Node" parent="." unique_id=825751901]
+script = ExtResource("3_tw12r")
+
+[node name="LodOctree" type="Node" parent="." unique_id=1070040983 node_paths=PackedStringArray("camera_tracker")]
+script = ExtResource("4_tw12r")
+world = ExtResource("5_xqm8g")
+camera_tracker = NodePath("../CameraTracker")
+
+[node name="OctreeDebugView" type="Node3D" parent="." unique_id=1590613230 node_paths=PackedStringArray("octree")]
+visible = false
+script = ExtResource("6_xqm8g")
+octree = NodePath("../LodOctree")
+
+[node name="TerrainMeshView" type="Node3D" parent="." unique_id=296184216 node_paths=PackedStringArray("builder")]
+script = ExtResource("6_hx6qw")
+builder = NodePath("../TerrainMeshBuilder")
+
+[node name="TerrainMeshBuilder" type="Node" parent="." unique_id=536928098 node_paths=PackedStringArray("octree")]
+script = ExtResource("7_riu67")
+octree = NodePath("../LodOctree")
