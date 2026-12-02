@@ -1,0 +1,166 @@
+extends SceneTree
+## Headless benchmark for the current octree and terrain meshing pipeline.
+## Run with: godot --headless --path . --script res://_dev_tools/meshing_benchmark.gd
+
+const WORLD_SCENE := preload("res://level/world.tscn")
+const CAMERA_POSITIONS: Array[Vector3] = [
+	Vector3(-24.221802, 73.11685, 219.31708),
+	Vector3(0.0, 30.0, 0.0),
+	Vector3(1000.0, 50.0, 1000.0),
+	Vector3(-1500.0, 100.0, -1500.0),
+	Vector3(2000.0, 30.0, 0.0),
+]
+
+var _builder: TerrainMeshBuilder
+var _octree: LodOctree
+var _view: TerrainMeshView
+var _camera: Camera3D
+
+
+func _initialize() -> void:
+	call_deferred("_run")
+
+
+func _run() -> void:
+	var world := WORLD_SCENE.instantiate() as Node3D
+	root.add_child(world)
+	_builder = world.get_node("TerrainMeshBuilder") as TerrainMeshBuilder
+	_octree = world.get_node("LodOctree") as LodOctree
+	_view = world.get_node("TerrainMeshView") as TerrainMeshView
+	_camera = world.get_node("Camera3D") as Camera3D
+
+	# Drive updates explicitly so each measurement includes exactly one camera change.
+	_builder.set_process(false)
+	(world.get_node("CameraTracker") as CameraTracker).set_process(false)
+
+	print("BENCHMARK world_size=%.0f max_depth=%d k=%.2f cells=%d batch=%d max_jobs=%d" % [
+		_octree.world.size, _octree.max_depth, _octree.k, _builder.cells_per_edge,
+		TerrainMeshBuilder.LEAVES_PER_JOB, TerrainMeshBuilder.MAX_ACTIVE_JOBS,
+	])
+
+	for camera_position in CAMERA_POSITIONS:
+		_camera.global_position = camera_position
+		await _measure_camera_position(camera_position)
+
+	_benchmark_cell_scaling()
+	_benchmark_octree_updates()
+	await _benchmark_continuous_movement()
+	quit()
+
+
+func _measure_camera_position(camera_position: Vector3) -> void:
+	var update_start := Time.get_ticks_usec()
+	_octree._on_camera_tracker_moved(camera_position)
+	var octree_ms := float(Time.get_ticks_usec() - update_start) / 1000.0
+
+	var pending := 0
+	var surface_leaves := 0
+	var depth_counts: Dictionary[int, int] = {}
+	for leaf: LodNode in _octree._leaves:
+		if not _builder._built_by_leaf.has(leaf):
+			pending += 1
+		if not LeafMesher._is_too_far_from_surface(leaf.bounds):
+			surface_leaves += 1
+		depth_counts[leaf.depth] = depth_counts.get(leaf.depth, 0) + 1
+
+	var settle_start := Time.get_ticks_usec()
+	var builder_total_ms := 0.0
+	var builder_max_ms := 0.0
+	var process_calls := 0
+	while not _builder._jobs.is_empty():
+		var process_start := Time.get_ticks_usec()
+		_builder._process(0.0)
+		var process_ms := float(Time.get_ticks_usec() - process_start) / 1000.0
+		builder_total_ms += process_ms
+		builder_max_ms = maxf(builder_max_ms, process_ms)
+		process_calls += 1
+		await create_timer(0.001).timeout
+
+	var settle_ms := float(Time.get_ticks_usec() - settle_start) / 1000.0
+	var vertices := 0
+	for instance: MeshInstance3D in _view._instances.values():
+		if instance.mesh == null or instance.mesh.get_surface_count() == 0:
+			continue
+		var arrays := instance.mesh.surface_get_arrays(0)
+		var points := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+		vertices += points.size()
+
+	print(
+		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d vertices=%d triangles=%d position_only_MiB=%.3f" % [
+			str(camera_position), _octree._leaves.size(), str(depth_counts), surface_leaves,
+			pending, octree_ms, settle_ms, builder_total_ms, builder_max_ms, process_calls,
+			_view._instances.size(), vertices, vertices / 3, vertices * 12.0 / 1048576.0,
+		]
+	)
+
+
+func _benchmark_cell_scaling() -> void:
+	# A depth-8-sized cube that definitely contains the placeholder plane.
+	var sample_leaf := LodNode.new(AABB(-Vector3.ONE * 8.0, Vector3.ONE * 16.0), 8)
+
+	for cells in [8, 16, 24, 32]:
+		var durations: Array[float] = []
+		var vertices := 0
+		for repetition in 3:
+			var start := Time.get_ticks_usec()
+			var points := LeafMesher.build(sample_leaf.bounds, cells)
+			durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
+			vertices = points.size()
+		print("CELLS %d repetitions_ms=%s vertices=%d triangles=%d" % [
+			cells, str(durations), vertices, vertices / 3,
+		])
+
+
+func _benchmark_continuous_movement() -> void:
+	var start_position := Vector3(-300.0, 30.0, 0.0)
+	await _measure_camera_position(start_position)
+
+	var durations: Array[float] = []
+	var max_jobs := 0
+	var max_pending := 0
+	var movement_start := Time.get_ticks_usec()
+	for step in 600:
+		_camera.global_position = start_position + Vector3(step, 0.0, 0.0)
+		var frame_start := Time.get_ticks_usec()
+		_octree._on_camera_tracker_moved(_camera.global_position)
+		_builder._process(0.0)
+		durations.append(float(Time.get_ticks_usec() - frame_start) / 1000.0)
+		max_jobs = maxi(max_jobs, _builder._jobs.size())
+		var pending: int = _octree._leaves.size() - _builder._built_by_leaf.size()
+		max_pending = maxi(max_pending, pending)
+		await create_timer(1.0 / 60.0).timeout
+	var movement_ms := float(Time.get_ticks_usec() - movement_start) / 1000.0
+
+	var drain_start := Time.get_ticks_usec()
+	while not _builder._jobs.is_empty():
+		_builder._process(0.0)
+		await create_timer(0.001).timeout
+	var drain_ms := float(Time.get_ticks_usec() - drain_start) / 1000.0
+
+	durations.sort()
+	var total := 0.0
+	for duration in durations:
+		total += duration
+	print("CONTINUOUS_60M_S frames=%d wall_ms=%.3f main_mean_ms=%.3f main_p95_ms=%.3f main_max_ms=%.3f max_jobs=%d max_pending=%d drain_ms=%.3f final_leaves=%d" % [
+		durations.size(), movement_ms, total / durations.size(),
+		durations[int(durations.size() * 0.95)], durations[-1], max_jobs, max_pending,
+		drain_ms, _octree._leaves.size(),
+	])
+
+
+func _benchmark_octree_updates() -> void:
+	var durations: Array[float] = []
+	var position := Vector3(0.0, 30.0, 0.0)
+	for step in 200:
+		position.x += 1.0
+		var start := Time.get_ticks_usec()
+		_octree._on_camera_tracker_moved(position)
+		durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
+	durations.sort()
+	var total := 0.0
+	for duration in durations:
+		total += duration
+	print("OCTREE_200_STEPS mean_ms=%.3f p95_ms=%.3f max_ms=%.3f final_leaves=%d" % [
+		total / durations.size(), durations[int(durations.size() * 0.95)], durations[-1],
+		_octree._leaves.size(),
+	])
