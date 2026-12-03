@@ -13,7 +13,7 @@ signal mesh_chunk_removed(chunk_key: Vector3i)
 
 const LEAVES_PER_JOB := 32
 const MAX_ACTIVE_JOBS := 4
-const RENDER_CHUNK_DEPTH := 4  # 256 m chunks: keeps leaf surfaces well under Godot's 256-per-mesh limit.
+const RENDER_CHUNK_DEPTH := 5  # 128 m chunks: keeps leaf surfaces below Godot's 256-per-mesh limit.
 
 ## The octree whose leaves get meshes.
 @export var octree: LodOctree:

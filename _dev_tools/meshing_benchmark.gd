@@ -9,6 +9,7 @@ const CAMERA_POSITIONS: Array[Vector3] = [
 	Vector3(1000.0, 50.0, 1000.0),
 	Vector3(-1500.0, 100.0, -1500.0),
 	Vector3(2000.0, 30.0, 0.0),
+	Vector3(381.24454, 73.11685, 834.54913),
 ]
 
 var _builder: TerrainMeshBuilder
@@ -125,19 +126,24 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 	_assert_no_deferred_work_left()
 	var settle_ms := float(Time.get_ticks_usec() - settle_start) / 1000.0
 	var vertices := 0
+	var index_count := 0
 	for instance: MeshInstance3D in _view._instances.values():
 		if instance.mesh == null:
 			continue
 		for surface in instance.mesh.get_surface_count():
 			var arrays := instance.mesh.surface_get_arrays(surface)
-			_validate_vertex_only_arrays(arrays)
+			_validate_indexed_arrays(arrays)
 			vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
+			index_count += (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size()
 
 	print(
-		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d vertices=%d triangles=%d position_only_MiB=%.3f" % [
+		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d unique_vertices=%d triangles=%d position_MiB=%.3f index_MiB=%.3f indexed_payload_MiB=%.3f" % [
 			str(camera_position), _octree._leaves.size(), str(depth_counts), surface_leaves,
 			pending, octree_ms, settle_ms, builder_total_ms, builder_max_ms, process_calls,
-			_view._instances.size(), vertices, vertices / 3, vertices * 12.0 / 1048576.0,
+			_view._instances.size(), vertices, index_count / 3,
+			vertices * 12.0 / 1048576.0,
+			index_count * 4.0 / 1048576.0,
+			(vertices * 12.0 + index_count * 4.0) / 1048576.0,
 		]
 	)
 
@@ -154,16 +160,25 @@ func _benchmark_cell_scaling() -> void:
 	for cells in [8, 16, 24, 32]:
 		var durations: Array[float] = []
 		var vertices := 0
+		var index_count := 0
 		for repetition in 3:
 			var start := Time.get_ticks_usec()
 			var arrays := LeafMesher.build(sample_leaf.bounds, cells)
 			durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
-			_validate_vertex_only_arrays(arrays, false)
+			_validate_indexed_arrays(arrays, false)
 			vertices = 0 if arrays.is_empty() else (
 				arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 			).size()
-		print("CELLS %d repetitions_ms=%s vertices=%d triangles=%d" % [
-			cells, str(durations), vertices, vertices / 3,
+			index_count = 0 if arrays.is_empty() else (
+				arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
+			).size()
+		print("CELLS %d repetitions_ms=%s unique_vertices=%d triangles=%d position_KiB=%.3f index_KiB=%.3f" % [
+			cells,
+			str(durations),
+			vertices,
+			index_count / 3,
+			vertices * 12.0 / 1024.0,
+			index_count * 4.0 / 1024.0,
 		])
 
 
@@ -223,17 +238,33 @@ func _assert_no_deferred_work_left() -> void:
 	assert(_builder._stale_chunks_by_leaf.is_empty(), "Stale surfaces remained after settling.")
 
 
-func _validate_vertex_only_arrays(arrays: Array, require_vertices: bool = true) -> void:
+func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true) -> void:
 	if arrays.is_empty():
 		assert(not require_vertices, "Empty surfaces should not be uploaded.")
 		return
+
 	assert(arrays.size() == Mesh.ARRAY_MAX, "Mesh arrays have the wrong size.")
 	var vertices := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
-	assert(not require_vertices or not vertices.is_empty(), "Empty surfaces should not be uploaded.")
-	assert(vertices.size() % 3 == 0, "Vertices do not form complete triangles.")
-	assert(arrays[Mesh.ARRAY_NORMAL] == null, "Normals were added in the transport-only stage.")
-	assert(arrays[Mesh.ARRAY_TEX_UV] == null, "UVs were added in the transport-only stage.")
-	assert(arrays[Mesh.ARRAY_INDEX] == null, "Indices were added in the transport-only stage.")
+	var indices := arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
+
+	assert(not require_vertices or not vertices.is_empty(),
+		"Empty surfaces should not be uploaded.")
+	assert(vertices.is_empty() == indices.is_empty(),
+		"Vertices and indices must be empty together.")
+	assert(indices.size() % 3 == 0, "Indices do not form complete triangles.")
+	assert(arrays[Mesh.ARRAY_NORMAL] == null,
+		"Normals were added in the indexing-only stage.")
+	assert(arrays[Mesh.ARRAY_TEX_UV] == null,
+		"UVs were added in the indexing-only stage.")
+
+	var used_vertices := PackedByteArray()
+	used_vertices.resize(vertices.size())
+	for index in indices:
+		assert(index >= 0 and index < vertices.size(), "Mesh index is out of range.")
+		used_vertices[index] = 1
+
+	for used in used_vertices:
+		assert(used == 1, "Generated vertex is not referenced by any triangle.")
 
 
 func _benchmark_octree_updates() -> void:

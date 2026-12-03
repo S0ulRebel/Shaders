@@ -4,8 +4,9 @@ extends RefCounted
 ## Runs marching cubes for one octree leaf and returns ArrayMesh-compatible arrays.
 ## Safe to run on a worker thread: it touches no nodes and creates no GPU resources.
 
-## Returns an array containing the unindexed triangle positions of the surface.
-## Three consecutive vertices form one triangle. An empty Array means no surface.
+## Returns indexed triangle positions of the surface inside [param bounds].
+## Vertices on the same grid edge are deduplicated within this leaf.
+## An empty Array means no surface. Three consecutive indices form one triangle.
 ## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
 ## the same count, so big leaves get big triangles and small leaves get small ones.
 static func build(bounds: AABB, cells: int) -> Array:
@@ -13,6 +14,7 @@ static func build(bounds: AABB, cells: int) -> Array:
 		return []
 
 	var values := _sample_grid(bounds, cells)
+	var sample_count := values.size()
 	var cell_size := bounds.size.x / cells
 	var points := cells + 1
 	var layer_stride := points * points
@@ -26,9 +28,22 @@ static func build(bounds: AABB, cells: int) -> Array:
 		points + 1 + layer_stride,
 		points + layer_stride,
 	])
+
 	var vertices := PackedVector3Array()
+	var indices := PackedInt32Array()
+
+	# A grid edge is identified by its two flattened sample endpoints.
+	# Sorting the endpoints gives every cell sharing that edge the same key.
+	var edge_vertices: Dictionary[int, int] = {}
+
+	# Avoid repeated dictionary lookups when a cell reuses an edge in its triangles.
+	var cell_edge_vertices := PackedInt32Array()
+	cell_edge_vertices.resize(12)
+
 	var corner_points: Array[Vector3] = []
 	corner_points.resize(8)
+	var corner_grid_points: Array[Vector3i] = []
+	corner_grid_points.resize(8)
 	var corner_values := PackedFloat32Array()
 	corner_values.resize(8)
 
@@ -46,24 +61,56 @@ static func build(bounds: AABB, cells: int) -> Array:
 					continue
 
 				# Only crossing cells need corner positions and interpolation values.
+				var cell_origin := Vector3i(x, y, z)
 				for corner in 8:
-					var grid_point: Vector3i = Vector3i(x, y, z) + MarchingCubesTables.CORNERS[corner]
+					var grid_point: Vector3i = (
+						cell_origin + MarchingCubesTables.CORNERS[corner]
+					)
+					corner_grid_points[corner] = grid_point
 					corner_points[corner] = bounds.position + Vector3(grid_point) * cell_size
-					corner_values[corner] = values[sample_index + corner_sample_offsets[corner]]
+					corner_values[corner] = values[
+						sample_index + corner_sample_offsets[corner]
+					]
+
+				cell_edge_vertices.fill(-1)
 
 				# The table row says which edges get a triangle corner. -1 ends the row.
 				var edges: Array = MarchingCubesTables.TRI_TABLE[case_index]
 				var i := 0
 				while edges[i] != -1:
-					var edge: Array = MarchingCubesTables.EDGES[edges[i]]
-					vertices.append(_point_on_edge(
-						corner_points[edge[0]], corner_points[edge[1]],
-						corner_values[edge[0]], corner_values[edge[1]]))
+					var edge_number: int = edges[i]
+					var vertex_index := cell_edge_vertices[edge_number]
+
+					if vertex_index == -1:
+						var edge: Array = MarchingCubesTables.EDGES[edge_number]
+						var corner_a: int = edge[0]
+						var corner_b: int = edge[1]
+
+						var endpoint_a := _index(corner_grid_points[corner_a], cells)
+						var endpoint_b := _index(corner_grid_points[corner_b], cells)
+						var edge_key := (
+							mini(endpoint_a, endpoint_b) * sample_count
+							+ maxi(endpoint_a, endpoint_b)
+						)
+
+						vertex_index = edge_vertices.get(edge_key, -1)
+						if vertex_index == -1:
+							vertex_index = vertices.size()
+							edge_vertices[edge_key] = vertex_index
+							vertices.append(_point_on_edge(
+								corner_points[corner_a], corner_points[corner_b],
+								corner_values[corner_a], corner_values[corner_b]
+							))
+
+						cell_edge_vertices[edge_number] = vertex_index
+
+					indices.append(vertex_index)
 					i += 1
 
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_INDEX] = indices
 	return arrays
 
 

@@ -318,10 +318,153 @@ no matching later baseline, so these measurements still do not isolate a precise
 array-transport cost. They are engineering checks, not proof of a regression or
 improvement.
 
+## Indexing isolated result
+
+Marching-cubes intersections are now deduplicated within each leaf using the
+flattened, sorted grid-edge endpoints as a canonical key. Triangles reference
+these unique vertices through a `PackedInt32Array`. Separate leaves are not
+welded together, and cross-LOD boundaries are unchanged.
+
+Normals and UVs remain absent. The only mesh payload changes are the reduction
+in duplicated positions and the addition of four-byte indices. The per-leaf
+edge dictionary and per-cell edge cache are temporary meshing allocations and
+are not retained in the deferred-result cache.
+
+The benchmark validates complete triangles, index ranges, and that every
+unique vertex is referenced. Its indexed-payload metric counts 12 bytes per
+unique position plus 4 bytes per index, excluding array containers, engine
+overhead, temporary meshing allocations, and GPU overhead.
+
+Two complete runs passed every validation. All six camera positions retained
+exactly the same triangle counts as the unindexed baseline. Unique-vertex counts
+fell by approximately 81.5%, and position-plus-index payload fell by
+approximately 48%. For example, the origin view changed from 1,763,196
+unindexed positions and 20.178 MiB to 326,332 unique vertices, 6.726 MiB of
+indices, and 10.461 MiB total indexed payload.
+
+| Metric | Latest array transport | Indexed run 1 | Indexed run 2 |
+| --- | ---: | ---: | ---: |
+| Continuous-flight main-thread mean | 10.75 ms | 13.80 ms | 25.84 ms |
+| Continuous-flight main-thread p95 | 20.00 ms | 25.60 ms | 48.53 ms |
+| Backlog drain after flight | 2.13 s | 4.15 s | 10.16 s |
+| Cell scaling, 8 cells, mean | 3.19 ms | 1.42 ms | 2.52 ms |
+| Cell scaling, 16 cells, mean | 24.30 ms | 11.08 ms | 20.25 ms |
+| Cell scaling, 24 cells, mean | 76.83 ms | 35.60 ms | 66.33 ms |
+| Cell scaling, 32 cells, mean | 178.49 ms | 82.34 ms | 143.65 ms |
+
+Direct meshing was faster in both runs, but machine-load variation was again
+substantial. Flight main-thread and drain timings were higher in both pairs;
+these variable runs do not isolate the cause. The reliable results are the
+identical triangle counts, large vertex-count reduction, and lower mesh payload.
+Rendering/GPU savings remain unmeasured and require visual and rendered testing.
+
+## 128 m render-chunk overflow fix
+
+A manual Godot run at camera `(381.24454, 73.11685, 834.54913)` exposed five
+occurrences of the 256-surfaces-per-mesh error in chunk `(9, 8, 11)`. That camera
+position was absent from the earlier fixed benchmark positions. Indexing did not
+cause the overflow: it changes vertex storage, not leaf or surface counts.
+
+`RENDER_CHUNK_DEPTH` is now 5, producing 128 m render chunks instead of 256 m.
+The failing camera position was added to the benchmark. A 600-frame headless run
+of the actual scene and the complete benchmark both finished without the surface
+limit error. All settlement and indexed-mesh validations passed.
+
+At the six pre-existing test positions, triangle counts, unique-vertex counts,
+and indexed payload remained identical. The newly covered position produced
+510,598 triangles from 283,818 unique vertices, with 9.091 MiB indexed payload.
+Render-chunk counts increased by approximately 31–62% at the common positions;
+for example, the origin changed from 190 to 259 chunks and the flight start from
+197 to 265.
+
+| Flight metric with 128 m chunks | Result |
+| --- | ---: |
+| Main-thread mean | 7.95 ms |
+| Main-thread p95 | 15.11 ms |
+| Main-thread worst frame | 29.31 ms |
+| Backlog drain after flight | 0.107 s |
+
+This was a strong run, but machine-load variation remains substantial and the
+benchmark is headless. It does not isolate how much of the improvement came from
+smaller chunks or measure rendering with the increased chunk-instance count.
+Adding the new camera position also changed the leaf selected by the cell-scaling
+test, so those direct-meshing figures are not compared with the earlier runs.
+
+The existing capacity guard still skips a surface if a chunk reaches the limit.
+No automatic overflow recovery was added; other camera positions and production
+SDFs must still be tested for capacity.
+
 ## Remaining work, updated priorities
 
 1. Cross-LOD seams (unchanged; required before real terrain; visual issue).
-2. Indexed meshes plus worker-generated normals/UVs (memory and vertex cost).
+2. Worker-generated normals/UVs (attribute memory and generation cost).
 3. Teleport settle of a few seconds still causes visible LOD catch-up.
 4. Re-run the benchmark with the production SDF; measure rendered frame rate.
 5. Consider a native mesher only if real terrain demands more headroom.
+
+## Continuation notes for a new session — 2026-12-03
+
+### Current implementation state
+
+- Array transport is complete and was committed as `d3da4bc` (`Transport leaf
+  meshes as array data`). `LeafMesher.build(bounds, cells)` returns an
+  `ArrayMesh`-compatible `Array`; jobs carry `arrays_by_leaf`, and the builder's
+  deferred cache stores `_pending_arrays`.
+- Indexed meshing is implemented in `terrain/leaf_mesher.gd`. Shared grid-edge
+  intersections are deduplicated per leaf with sorted flattened-endpoint keys,
+  a temporary `Dictionary[int, int]`, and a 12-entry per-cell cache. Output
+  contains `Mesh.ARRAY_VERTEX` and `Mesh.ARRAY_INDEX`; normals and UVs are still
+  absent. Separate leaves are not welded.
+- `RENDER_CHUNK_DEPTH = 5` in `terrain/terrain_mesh_builder.gd`, giving 128 m
+  render chunks. The previously failing camera position is included in
+  `_dev_tools/meshing_benchmark.gd`.
+- Headless scene and benchmark checks pass, including indexed-array validation,
+  deferred-swap settlement, and the reproduced surface-overflow position.
+  Rendered/GPU performance and a subsequent manual visual check remain pending.
+
+### Next isolated implementation stages
+
+1. **Worker-generated normals only.** Do not add UVs in this stage. The discussed
+   design is a `NormalCalculationMethod` enum with `GRADIENT` as the default and
+   `AREA_WEIGHTED` as the alternative. The builder should expose the choice, and
+   each worker job should receive an immutable snapshot. Changing the setting
+   affects newly generated leaves, not already-cached meshes. This design was
+   discussed, but exact normals code has not yet been approved or implemented.
+2. **Worker-generated UVs only** after normals have been benchmarked and reviewed.
+   The proposed starting mapping is normalized world-space XZ; triplanar mapping
+   remains separate.
+3. Benchmark and document each stage independently. Do not recombine the stages
+   or assume that generation time, main-thread time, and rendering cost move in
+   the same direction.
+
+On resume, prepare the exact normals-only code for approval before editing. Do
+not implement it automatically.
+
+### Validation commands
+
+From `C:\code\Shaders`, using the installed Godot console executable:
+
+```bat
+"C:\Godot\Godot_v4.7.2-stable_win64.exe\Godot_v4.7.2-stable_win64_console.exe" --headless --path "C:\code\Shaders" --quit-after 600
+```
+
+```bat
+"C:\Godot\Godot_v4.7.2-stable_win64.exe\Godot_v4.7.2-stable_win64_console.exe" --headless --path "C:\code\Shaders" --script res://_dev_tools/meshing_benchmark.gd
+```
+
+Compare triangle counts, unique vertices, position/index/attribute payload,
+settlement assertions, worker timings, and flight timings. Machine load caused
+large timing variation during earlier runs, including a video call; repeat
+measurements before attributing a performance change.
+
+### Working-tree and approval precautions
+
+- `level/world.tscn` contains the user's camera transform and is intentionally
+  excluded from the indexing/chunk-fix commit. Preserve it; do not stage, revert,
+  or overwrite it without permission.
+- Show the exact files and code for approval before implementation. Commit and
+  push only when the user explicitly asks, and keep unrelated working-tree
+  changes out of commits.
+- The 256-surface capacity guard still skips a surface when its limit is reached.
+  The 128 m chunk change fixed the reproduced case, but automatic overflow
+  recovery and broader capacity testing remain unresolved.
