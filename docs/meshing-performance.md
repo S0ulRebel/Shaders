@@ -284,6 +284,40 @@ longer runs, so these figures are engineering checks, not rigorous benchmarks.
 The headless test does not measure rendering or isolate specific visual artifacts.
 A subsequent manual run in Godot was reported as satisfactory.
 
+## Array transport isolated result
+
+The mesher, worker jobs, deferred-result cache, and builder now transport
+`ArrayMesh`-compatible arrays. At this stage the arrays still contain only the
+original unindexed positions: normals, UVs, and indices are absent. The marching
+cubes traversal and interpolation code are unchanged.
+
+The cell-scaling benchmark previously used a hard-coded cube that contained no
+surface with the current noise terrain. It now selects an actually rendered
+depth-8 leaf. That leaf produces no triangles at 8 cells per edge because the
+coarser sampling finds no crossing; higher resolutions produce real geometry.
+
+At all six measured camera positions, triangle counts and position-only payload
+totals matched the baseline exactly. All settlement assertions and vertex-only
+format checks passed in the final run. The payload metric does not include the
+small array containers or total process/GPU memory.
+
+| Metric | Baseline | Transport, first passing run | Transport, later run |
+| --- | ---: | ---: | ---: |
+| Continuous-flight main-thread mean | 33.53 ms | 40.88 ms | 10.75 ms |
+| Continuous-flight main-thread p95 | 61.16 ms | 77.80 ms | 20.00 ms |
+| Backlog drain after flight | 11.77 s | 13.12 s | 2.13 s |
+| Cell scaling, 8 cells, mean | 3.41 ms | 2.95 ms | 3.19 ms |
+| Cell scaling, 16 cells, mean | 23.67 ms | 26.10 ms | 24.30 ms |
+| Cell scaling, 24 cells, mean | 81.60 ms | 90.48 ms | 76.83 ms |
+| Cell scaling, 32 cells, mean | 176.92 ms | 192.14 ms | 178.49 ms |
+
+The early runs coincided with a reported video call and showed substantial
+timing variation. A later run after the call was dramatically faster and again
+passed every validation, with identical geometry and position payload. There is
+no matching later baseline, so these measurements still do not isolate a precise
+array-transport cost. They are engineering checks, not proof of a regression or
+improvement.
+
 ## Remaining work, updated priorities
 
 1. Cross-LOD seams (unchanged; required before real terrain; visual issue).

@@ -130,6 +130,7 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 			continue
 		for surface in instance.mesh.get_surface_count():
 			var arrays := instance.mesh.surface_get_arrays(surface)
+			_validate_vertex_only_arrays(arrays)
 			vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
 
 	print(
@@ -142,17 +143,25 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 
 
 func _benchmark_cell_scaling() -> void:
-	# A depth-8-sized cube that definitely contains the placeholder plane.
-	var sample_leaf := LodNode.new(AABB(-Vector3.ONE * 8.0, Vector3.ONE * 16.0), 8)
+	# Use a currently rendered depth-8 leaf so the test measures real geometry.
+	var sample_leaf: LodNode = null
+	for leaf: LodNode in _builder._chunk_by_leaf:
+		if leaf.depth == 8:
+			sample_leaf = leaf
+			break
+	assert(sample_leaf != null, "No rendered depth-8 leaf is available for cell scaling.")
 
 	for cells in [8, 16, 24, 32]:
 		var durations: Array[float] = []
 		var vertices := 0
 		for repetition in 3:
 			var start := Time.get_ticks_usec()
-			var points := LeafMesher.build(sample_leaf.bounds, cells)
+			var arrays := LeafMesher.build(sample_leaf.bounds, cells)
 			durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
-			vertices = points.size()
+			_validate_vertex_only_arrays(arrays, false)
+			vertices = 0 if arrays.is_empty() else (
+				arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+			).size()
 		print("CELLS %d repetitions_ms=%s vertices=%d triangles=%d" % [
 			cells, str(durations), vertices, vertices / 3,
 		])
@@ -177,7 +186,7 @@ func _benchmark_continuous_movement() -> void:
 		max_jobs = maxi(max_jobs, _builder._jobs.size())
 		max_pending = maxi(max_pending, _count_pending_current_leaves())
 		max_stale = maxi(max_stale, _builder._stale_chunks_by_leaf.size())
-		max_deferred = maxi(max_deferred, _builder._pending_vertices.size())
+		max_deferred = maxi(max_deferred, _builder._pending_arrays.size())
 		await create_timer(1.0 / 60.0).timeout
 	var movement_ms := float(Time.get_ticks_usec() - movement_start) / 1000.0
 
@@ -210,8 +219,21 @@ func _count_pending_current_leaves() -> int:
 func _assert_no_deferred_work_left() -> void:
 	assert(_builder._jobs.is_empty(), "Mesh jobs remained after settling.")
 	assert(_builder._unbuilt_by_chunk.is_empty(), "Chunk readiness counters did not drain.")
-	assert(_builder._pending_vertices.is_empty(), "Finished replacement surfaces were never activated.")
+	assert(_builder._pending_arrays.is_empty(), "Finished replacement surfaces were never activated.")
 	assert(_builder._stale_chunks_by_leaf.is_empty(), "Stale surfaces remained after settling.")
+
+
+func _validate_vertex_only_arrays(arrays: Array, require_vertices: bool = true) -> void:
+	if arrays.is_empty():
+		assert(not require_vertices, "Empty surfaces should not be uploaded.")
+		return
+	assert(arrays.size() == Mesh.ARRAY_MAX, "Mesh arrays have the wrong size.")
+	var vertices := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+	assert(not require_vertices or not vertices.is_empty(), "Empty surfaces should not be uploaded.")
+	assert(vertices.size() % 3 == 0, "Vertices do not form complete triangles.")
+	assert(arrays[Mesh.ARRAY_NORMAL] == null, "Normals were added in the transport-only stage.")
+	assert(arrays[Mesh.ARRAY_TEX_UV] == null, "UVs were added in the transport-only stage.")
+	assert(arrays[Mesh.ARRAY_INDEX] == null, "Indices were added in the transport-only stage.")
 
 
 func _benchmark_octree_updates() -> void:

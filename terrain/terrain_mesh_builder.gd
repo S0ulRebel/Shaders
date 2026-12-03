@@ -35,8 +35,8 @@ var _current_leaves: Dictionary[LodNode, bool] = {}
 ## This includes visible stale leaves and finished results awaiting activation.
 var _built_by_leaf: Dictionary[LodNode, bool] = {}
 
-## Finished current-leaf results waiting for overlapping stale surfaces to retire.
-var _pending_vertices: Dictionary[LodNode, PackedVector3Array] = {}
+## Finished current-leaf arrays waiting for overlapping stale surfaces to retire.
+var _pending_arrays: Dictionary[LodNode, Array] = {}
 
 ## Number of unbuilt current leaves touching each render chunk.
 var _unbuilt_by_chunk: Dictionary[Vector3i, int] = {}
@@ -56,7 +56,7 @@ var _meshes_by_chunk: Dictionary[Vector3i, ArrayMesh] = {}
 var _leaves_by_chunk: Dictionary[Vector3i, Array] = {}
 var _chunk_by_leaf: Dictionary[LodNode, Vector3i] = {}
 ## Queued per-leaf updates. An empty array means the leaf's surface is removed.
-var _dirty_leaves: Dictionary[LodNode, PackedVector3Array] = {}
+var _dirty_leaves: Dictionary[LodNode, Array] = {}
 
 
 func _ready() -> void:
@@ -84,7 +84,7 @@ func _process(_delta: float) -> void:
 				continue
 
 			_built_by_leaf[leaf] = true
-			_pending_vertices[leaf] = job.vertices_by_leaf[index]
+			_pending_arrays[leaf] = job.arrays_by_leaf[index]
 			finished_leaves.append(leaf)
 			_mark_leaf_built(leaf, ready_chunks)
 
@@ -93,7 +93,7 @@ func _process(_delta: float) -> void:
 
 	# Results with no overlapping old surface need no deferral.
 	for leaf in finished_leaves:
-		if _pending_vertices.has(leaf) and not _has_overlapping_stale(leaf):
+		if _pending_arrays.has(leaf) and not _has_overlapping_stale(leaf):
 			_activate_pending_leaf(leaf)
 
 	_flush_dirty_leaves()
@@ -133,7 +133,7 @@ func _on_octree_leaves_changed(leaves: Array[LodNode]) -> void:
 		else:
 			# Empty or still-pending results have no visible surface to preserve.
 			_built_by_leaf.erase(leaf)
-			_pending_vertices.erase(leaf)
+			_pending_arrays.erase(leaf)
 
 	# A camera reversal can make an old surface current again.
 	for leaf in _leaves:
@@ -250,10 +250,10 @@ func _retire_stale_leaf(leaf: LodNode) -> void:
 			return
 
 	for replacement in replacements:
-		if _pending_vertices.has(replacement):
+		if _pending_arrays.has(replacement):
 			_activate_pending_leaf(replacement)
 
-	_remove_leaf_vertices(leaf)
+	_remove_leaf_arrays(leaf)
 	_built_by_leaf.erase(leaf)
 	_untrack_stale_leaf(leaf)
 
@@ -292,23 +292,31 @@ func _pump_jobs() -> void:
 
 ## Moves a finished result out of the deferred CPU cache and queues its upload.
 func _activate_pending_leaf(leaf: LodNode) -> void:
-	var vertices: PackedVector3Array = _pending_vertices[leaf]
-	_pending_vertices.erase(leaf)
-	if not vertices.is_empty():
-		_store_leaf_vertices(leaf, vertices)
+	var arrays: Array = _pending_arrays[leaf]
+	_pending_arrays.erase(leaf)
+	if _has_geometry(arrays):
+		_store_leaf_arrays(leaf, arrays)
 
 
 ## Queues a finished non-empty leaf result for upload as its own surface.
-func _store_leaf_vertices(leaf: LodNode, vertices: PackedVector3Array) -> void:
+func _store_leaf_arrays(leaf: LodNode, arrays: Array) -> void:
 	_chunk_by_leaf[leaf] = _chunk_key_for(leaf.bounds)
-	_dirty_leaves[leaf] = vertices
+	_dirty_leaves[leaf] = arrays
+
+
+## Empty arrays represent no geometry; non-empty results always contain vertices.
+func _has_geometry(arrays: Array) -> bool:
+	if arrays.is_empty():
+		return false
+	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
+	return not vertices.is_empty()
 
 
 ## Queues removal of a stale leaf's surface.
-func _remove_leaf_vertices(leaf: LodNode) -> void:
+func _remove_leaf_arrays(leaf: LodNode) -> void:
 	if not _chunk_by_leaf.has(leaf):
 		return
-	_dirty_leaves[leaf] = PackedVector3Array()
+	_dirty_leaves[leaf] = []
 
 
 ## Uses the centre of each leaf to assign it to one stable world-space render chunk.
@@ -378,8 +386,8 @@ func _flush_dirty_leaves() -> void:
 
 		# First remove every outgoing surface in this chunk.
 		for leaf: LodNode in chunk_ops:
-			var vertices: PackedVector3Array = _dirty_leaves[leaf]
-			if not vertices.is_empty():
+			var arrays: Array = _dirty_leaves[leaf]
+			if _has_geometry(arrays):
 				continue
 			var old_index := leaves.find(leaf)
 			if old_index >= 0:
@@ -389,8 +397,8 @@ func _flush_dirty_leaves() -> void:
 
 		# Then add or replace incoming surfaces.
 		for leaf: LodNode in chunk_ops:
-			var vertices: PackedVector3Array = _dirty_leaves[leaf]
-			if vertices.is_empty():
+			var arrays: Array = _dirty_leaves[leaf]
+			if not _has_geometry(arrays):
 				continue
 
 			var old_index := leaves.find(leaf)
@@ -398,9 +406,6 @@ func _flush_dirty_leaves() -> void:
 				mesh.surface_remove(old_index)
 				leaves.remove_at(old_index)
 
-			var arrays: Array = []
-			arrays.resize(Mesh.ARRAY_MAX)
-			arrays[Mesh.ARRAY_VERTEX] = vertices
 			if mesh.get_surface_count() >= 256:  # MAX_MESH_SURFACES is not exposed to GDScript.
 				push_error("Chunk %s hit the 256-surface limit; raise RENDER_CHUNK_DEPTH." % chunk_key)
 				continue  # Skip the append too, so leaves and surfaces stay in sync.
@@ -426,7 +431,7 @@ func _rebuild_all() -> void:
 	_leaves_by_chunk.clear()
 	_chunk_by_leaf.clear()
 	_built_by_leaf.clear()
-	_pending_vertices.clear()
+	_pending_arrays.clear()
 	_unbuilt_by_chunk.clear()
 	_stale_leaves_by_chunk.clear()
 	_stale_chunks_by_leaf.clear()

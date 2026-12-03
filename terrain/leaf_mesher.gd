@@ -1,16 +1,16 @@
 @tool
 class_name LeafMesher
 extends RefCounted
-## Runs marching cubes for one octree leaf and returns its triangle points.
+## Runs marching cubes for one octree leaf and returns ArrayMesh-compatible arrays.
 ## Safe to run on a worker thread: it touches no nodes and creates no GPU resources.
 
-## Returns the triangle points of the surface inside [param bounds], three per triangle.
-## The list is empty when the surface does not pass through this cube.
+## Returns an array containing the unindexed triangle positions of the surface.
+## Three consecutive vertices form one triangle. An empty Array means no surface.
 ## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
 ## the same count, so big leaves get big triangles and small leaves get small ones.
-static func build(bounds: AABB, cells: int) -> PackedVector3Array:
+static func build(bounds: AABB, cells: int) -> Array:
 	if _is_too_far_from_surface(bounds):
-		return PackedVector3Array()
+		return []
 
 	var values := _sample_grid(bounds, cells)
 	var cell_size := bounds.size.x / cells
@@ -61,7 +61,10 @@ static func build(bounds: AABB, cells: int) -> PackedVector3Array:
 						corner_values[edge[0]], corner_values[edge[1]]))
 					i += 1
 
-	return vertices
+	var arrays: Array = []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = vertices
+	return arrays
 
 
 ## True when the surface cannot pass through the cube, so the cube can be skipped.

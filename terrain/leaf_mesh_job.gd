@@ -7,8 +7,9 @@ extends RefCounted
 ## Leaves this batch was created for. Read by the main thread after [method finish].
 var leaves: Array[LodNode] = []
 
-## Triangle points for each leaf, in the same order as [member leaves].
-var vertices_by_leaf: Array[PackedVector3Array] = []
+## ArrayMesh-compatible arrays for each leaf, in the same order as [member leaves].
+## At this stage, each result contains only unindexed vertex positions.
+var arrays_by_leaf: Array[Array] = []
 
 ## Generation helps the builder discard results from an outdated settings rebuild.
 var generation: int
@@ -24,7 +25,7 @@ func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int) -> voi
 	generation = job_generation
 	for leaf in leaves:
 		_bounds_by_leaf.append(leaf.bounds)
-		vertices_by_leaf.append(PackedVector3Array())
+		arrays_by_leaf.append([])
 
 
 ## Starts the batch on a worker thread.
@@ -45,4 +46,4 @@ func finish() -> void:
 ## Runs on a worker thread: touches no nodes and creates no GPU resources.
 func _run() -> void:
 	for index in _bounds_by_leaf.size():
-		vertices_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells)
+		arrays_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells)
