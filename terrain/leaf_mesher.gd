@@ -64,12 +64,33 @@ static func build(bounds: AABB, cells: int) -> PackedVector3Array:
 	return vertices
 
 
-## True when the surface is too far away to pass through the cube, so the cube can be skipped.
-## The SDF tells how far the surface is from the cube's centre. If that is further than
-## the cube's corners are from its centre, the surface cannot be inside the cube.
+## True when the surface cannot pass through the cube, so the cube can be skipped.
+## First the whole-cube centre test; if that fails, a 4x4x4 sub-cube test. Every
+## sub-cube must be provably all-air or all-rock with one shared sign: the SDF is a
+## conservative distance, so |value| beyond a sub-cube's half-diagonal proves its
+## sign everywhere inside. Mixed or uncertain sub-cubes mean the leaf gets meshed.
 static func _is_too_far_from_surface(bounds: AABB) -> bool:
 	var half_diagonal := bounds.size.length() * 0.5
-	return absf(TerrainSdf.sample(bounds.get_center())) > half_diagonal
+	if absf(TerrainSdf.sample(bounds.get_center())) > half_diagonal:
+		return true
+
+	const SUB_CELLS := 4
+	var sub_size := bounds.size.x / SUB_CELLS
+	var sub_half_diagonal := sub_size * sqrt(3.0) * 0.5
+	var leaf_sign := 0
+	for z in SUB_CELLS:
+		for y in SUB_CELLS:
+			for x in SUB_CELLS:
+				var center := bounds.position + (Vector3(x, y, z) + Vector3.ONE * 0.5) * sub_size
+				var value := TerrainSdf.sample(center)
+				if absf(value) <= sub_half_diagonal:
+					return false  # This sub-cube may contain the surface.
+				var sign := 1 if value > 0.0 else -1
+				if leaf_sign == 0:
+					leaf_sign = sign
+				elif sign != leaf_sign:
+					return false  # Both signs are present: the surface crosses the leaf.
+	return true
 
 
 ## Asks the SDF at every grid point of the leaf: ([param cells] + 1) points along each edge.

@@ -1,7 +1,8 @@
 @tool
 class_name TerrainMeshBuilder
 extends Node
-## Builds changed octree leaves in batches and combines their geometry into spatial meshes.
+## Builds changed octree leaves in batches and stores each leaf as its own
+## surface in a persistent spatial chunk mesh.
 
 ## A combined mesh for one rendering chunk is ready or has changed.
 signal mesh_chunk_updated(chunk_key: Vector3i, mesh: ArrayMesh)
@@ -11,7 +12,7 @@ signal mesh_chunk_removed(chunk_key: Vector3i)
 
 const LEAVES_PER_JOB := 32
 const MAX_ACTIVE_JOBS := 4
-const RENDER_CHUNK_DEPTH := 3
+const RENDER_CHUNK_DEPTH := 4  # 256 m chunks: keeps leaf surfaces well under Godot's 256-per-mesh limit.
 
 ## The octree whose leaves get meshes.
 @export var octree: LodOctree:
@@ -37,10 +38,13 @@ var _jobs: Array[LeafMeshJob] = []
 var _inflight_generation: Dictionary[LodNode, int] = {}
 var _generation := 0
 
-## Cached leaf vertices grouped by a fixed depth-3 world grid.
-var _vertices_by_chunk: Dictionary[Vector3i, Dictionary] = {}
+## One persistent mesh per render chunk, with one surface per leaf.
+var _meshes_by_chunk: Dictionary[Vector3i, ArrayMesh] = {}
+## Surface order inside each chunk mesh: surface N belongs to leaves[N].
+var _leaves_by_chunk: Dictionary[Vector3i, Array] = {}
 var _chunk_by_leaf: Dictionary[LodNode, Vector3i] = {}
-var _dirty_chunks: Dictionary[Vector3i, bool] = {}
+## Queued per-leaf updates. An empty array means the leaf's surface is removed.
+var _dirty_leaves: Dictionary[LodNode, PackedVector3Array] = {}
 
 
 func _ready() -> void:
@@ -49,7 +53,7 @@ func _ready() -> void:
 	octree.leaves_changed.connect(_on_octree_leaves_changed)
 
 
-## Completes bounded batches and uploads changed chunk meshes on the main thread.
+## Completes bounded batches and uploads changed leaf surfaces on the main thread.
 func _process(_delta: float) -> void:
 	for job in _jobs.duplicate():
 		if not job.is_done():
@@ -69,7 +73,7 @@ func _process(_delta: float) -> void:
 			if not vertices.is_empty():
 				_store_leaf_vertices(leaf, vertices)
 
-	_flush_dirty_chunks()
+	_flush_dirty_leaves()
 	_pump_jobs()
 
 
@@ -98,7 +102,7 @@ func _on_octree_leaves_changed(leaves: Array[LodNode]) -> void:
 			_remove_leaf_vertices(leaf)
 			_built_by_leaf.erase(leaf)
 
-	_flush_dirty_chunks()
+	_flush_dirty_leaves()
 	_pump_jobs()
 
 
@@ -124,30 +128,17 @@ func _pump_jobs() -> void:
 		_jobs.append(job)
 
 
-## Stores a finished leaf result and marks its spatial render chunk for repacking.
+## Queues a finished leaf result for upload as its own surface.
 func _store_leaf_vertices(leaf: LodNode, vertices: PackedVector3Array) -> void:
-	var chunk_key := _chunk_key_for(leaf.bounds)
-	var chunk_vertices: Dictionary = _vertices_by_chunk.get(chunk_key, {})
-	chunk_vertices[leaf] = vertices
-	_vertices_by_chunk[chunk_key] = chunk_vertices
-	_chunk_by_leaf[leaf] = chunk_key
-	_dirty_chunks[chunk_key] = true
+	_chunk_by_leaf[leaf] = _chunk_key_for(leaf.bounds)
+	_dirty_leaves[leaf] = vertices
 
 
-## Removes a leaf's cached result and marks its old render chunk for repacking.
+## Queues removal of a stale leaf's surface.
 func _remove_leaf_vertices(leaf: LodNode) -> void:
 	if not _chunk_by_leaf.has(leaf):
 		return
-
-	var chunk_key: Vector3i = _chunk_by_leaf[leaf]
-	var chunk_vertices: Dictionary = _vertices_by_chunk[chunk_key]
-	chunk_vertices.erase(leaf)
-	if chunk_vertices.is_empty():
-		_vertices_by_chunk.erase(chunk_key)
-	else:
-		_vertices_by_chunk[chunk_key] = chunk_vertices
-	_chunk_by_leaf.erase(leaf)
-	_dirty_chunks[chunk_key] = true
+	_dirty_leaves[leaf] = PackedVector3Array()
 
 
 ## Uses the centre of each leaf to assign it to one stable world-space render chunk.
@@ -163,37 +154,66 @@ func _chunk_key_for(bounds: AABB) -> Vector3i:
 	)
 
 
-## Combines cached leaf vertices for each changed chunk into one ArrayMesh surface.
-func _flush_dirty_chunks() -> void:
-	for chunk_key in _dirty_chunks.keys():
-		var vertices := PackedVector3Array()
-		var chunk_vertices: Dictionary = _vertices_by_chunk.get(chunk_key, {})
-		for leaf_vertices in chunk_vertices.values():
-			vertices.append_array(leaf_vertices)
+## Applies queued per-leaf surface swaps. Only changed leaves are uploaded;
+## every other surface stays on the GPU untouched.
+func _flush_dirty_leaves() -> void:
+	# Snapshot each leaf's chunk up front: removals erase _chunk_by_leaf entries
+	# while later chunks are still being processed.
+	var op_chunk: Dictionary[LodNode, Vector3i] = {}
+	var dirty_chunks: Dictionary[Vector3i, bool] = {}
+	for leaf: LodNode in _dirty_leaves.keys():
+		var chunk_key: Vector3i = _chunk_by_leaf[leaf]
+		op_chunk[leaf] = chunk_key
+		dirty_chunks[chunk_key] = true
 
-		if vertices.is_empty():
+	for chunk_key: Vector3i in dirty_chunks.keys():
+		var mesh: ArrayMesh = _meshes_by_chunk.get(chunk_key)
+		if mesh == null:
+			mesh = ArrayMesh.new()
+			_meshes_by_chunk[chunk_key] = mesh
+		var leaves: Array = _leaves_by_chunk.get(chunk_key, [])
+		_leaves_by_chunk[chunk_key] = leaves
+
+		for leaf: LodNode in _dirty_leaves.keys():
+			if op_chunk[leaf] != chunk_key:
+				continue
+			var old_index := leaves.find(leaf)
+			if old_index >= 0:
+				mesh.surface_remove(old_index)
+				leaves.remove_at(old_index)
+			var vertices: PackedVector3Array = _dirty_leaves[leaf]
+			if vertices.is_empty():
+				_chunk_by_leaf.erase(leaf)
+				continue
+			var arrays: Array = []
+			arrays.resize(Mesh.ARRAY_MAX)
+			arrays[Mesh.ARRAY_VERTEX] = vertices
+			if mesh.get_surface_count() >= 256:  # MAX_MESH_SURFACES is not exposed to GDScript.
+				push_error("Chunk %s hit the 256-surface limit; raise RENDER_CHUNK_DEPTH." % chunk_key)
+				continue  # Skip the append too, so leaves and surfaces stay in sync.
+			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+			leaves.append(leaf)
+
+		if leaves.is_empty():
+			_meshes_by_chunk.erase(chunk_key)
+			_leaves_by_chunk.erase(chunk_key)
 			mesh_chunk_removed.emit(chunk_key)
-			continue
+		else:
+			mesh_chunk_updated.emit(chunk_key, mesh)
 
-		var arrays: Array = []
-		arrays.resize(Mesh.ARRAY_MAX)
-		arrays[Mesh.ARRAY_VERTEX] = vertices
-		var mesh := ArrayMesh.new()
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		mesh_chunk_updated.emit(chunk_key, mesh)
-
-	_dirty_chunks.clear()
+	_dirty_leaves.clear()
 
 
 ## Invalidates cached geometry and asks the latest leaf set to rebuild at the new resolution.
 func _rebuild_all() -> void:
 	_generation += 1
-	for chunk_key in _vertices_by_chunk.keys():
+	for chunk_key in _meshes_by_chunk.keys():
 		mesh_chunk_removed.emit(chunk_key)
-	_vertices_by_chunk.clear()
+	_meshes_by_chunk.clear()
+	_leaves_by_chunk.clear()
 	_chunk_by_leaf.clear()
 	_built_by_leaf.clear()
-	_dirty_chunks.clear()
+	_dirty_leaves.clear()
 	_inflight_generation.clear()
 	if is_node_ready():
 		_pump_jobs()

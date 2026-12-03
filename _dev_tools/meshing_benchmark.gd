@@ -38,6 +38,8 @@ func _run() -> void:
 		TerrainMeshBuilder.LEAVES_PER_JOB, TerrainMeshBuilder.MAX_ACTIVE_JOBS,
 	])
 
+	_validate_sdf_rejection()
+
 	for camera_position in CAMERA_POSITIONS:
 		_camera.global_position = camera_position
 		await _measure_camera_position(camera_position)
@@ -46,6 +48,50 @@ func _run() -> void:
 	_benchmark_octree_updates()
 	await _benchmark_continuous_movement()
 	quit()
+
+
+func _validate_sdf_rejection() -> void:
+	var rng := RandomNumberGenerator.new()
+	rng.seed = 42
+
+	# A. The scaled field's gradient must never exceed 1, or the distance
+	# guarantee (and therefore empty-leaf rejection) is void.
+	var max_gradient := 0.0
+	for i in 5000:
+		var p := Vector3(rng.randf_range(-2048, 2048), rng.randf_range(-100, 200),
+			rng.randf_range(-2048, 2048))
+		var step := 0.5
+		var gradient := Vector3(
+			TerrainSdf.sample(p + Vector3(step, 0, 0)) - TerrainSdf.sample(p - Vector3(step, 0, 0)),
+			TerrainSdf.sample(p + Vector3(0, step, 0)) - TerrainSdf.sample(p - Vector3(0, step, 0)),
+			TerrainSdf.sample(p + Vector3(0, 0, step)) - TerrainSdf.sample(p - Vector3(0, 0, step))
+		) / (2.0 * step)
+		max_gradient = maxf(max_gradient, gradient.length())
+	print("SDF_GRADIENT max=%.3f must_be<=1.0" % max_gradient)
+	assert(max_gradient <= 1.0, "Raise TerrainSdf.SLOPE_BOUND.")
+
+	# B. Brute-force check: no rejected cube may contain a sign change.
+	var rejected := 0
+	var missed := 0
+	for i in 2000:
+		var center := Vector3(rng.randf_range(-2048, 2048), rng.randf_range(-100, 200),
+			rng.randf_range(-2048, 2048))
+		var bounds := AABB(center - Vector3.ONE * 8.0, Vector3.ONE * 16.0)
+		if not LeafMesher._is_too_far_from_surface(bounds):
+			continue
+		rejected += 1
+		var lowest := INF
+		var highest := -INF
+		for x in 9:
+			for y in 9:
+				for z in 9:
+					var v := TerrainSdf.sample(bounds.position + Vector3(x, y, z) * 2.0)
+					lowest = minf(lowest, v)
+					highest = maxf(highest, v)
+		if lowest < 0.0 and highest > 0.0:
+			missed += 1
+	print("SDF_REJECTION rejected=%d wrongly_rejected=%d" % [rejected, missed])
+	assert(missed == 0, "Rejection skipped cubes containing surface.")
 
 
 func _measure_camera_position(camera_position: Vector3) -> void:
@@ -79,11 +125,11 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 	var settle_ms := float(Time.get_ticks_usec() - settle_start) / 1000.0
 	var vertices := 0
 	for instance: MeshInstance3D in _view._instances.values():
-		if instance.mesh == null or instance.mesh.get_surface_count() == 0:
+		if instance.mesh == null:
 			continue
-		var arrays := instance.mesh.surface_get_arrays(0)
-		var points := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
-		vertices += points.size()
+		for surface in instance.mesh.get_surface_count():
+			var arrays := instance.mesh.surface_get_arrays(surface)
+			vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
 
 	print(
 		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d vertices=%d triangles=%d position_only_MiB=%.3f" % [
