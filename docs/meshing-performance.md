@@ -199,3 +199,73 @@ From the project directory on the benchmark machine:
 ```
 
 The benchmark drives the scene without modifying the production mesher. Results will vary with hardware, engine build, camera position, SDF complexity, and mesh resolution.
+
+---
+
+# Update: 2026-12-03 — noise-terrain stress test and performance fixes
+
+The original review above describes the flat-plane prototype. Since then the
+pipeline was stress-tested with realistic geometry and optimized. All results
+below are from the same benchmark script on the same machine, so ratios matter
+more than absolute milliseconds.
+
+## Changes made
+
+- **No-op LOD gating** (commit `9c0e80e`): `LodNode.update` reports real
+  split/merge changes; `leaves_changed` fires only when topology changes.
+- **Noise test terrain**: `TerrainSdf.sample` now returns rolling hills plus
+  3D cave/overhang noise, divided by a validated slope bound
+  (`SLOPE_BOUND = 12`) so empty-leaf rejection remains conservative.
+- **Sub-cube rejection**: `LeafMesher._is_too_far_from_surface` adds a 4×4×4
+  sub-cube test. The global slope bound alone made almost every leaf a surface
+  candidate; sub-cubes restored most rejection power.
+- **Per-leaf surfaces**: `TerrainMeshBuilder` keeps one persistent `ArrayMesh`
+  per render chunk with one surface per leaf. Changed leaves swap only their
+  own surface; whole-chunk repacking is gone.
+- **256 m render chunks** (`RENDER_CHUNK_DEPTH = 4`): a 512 m chunk approached
+  Godot's 256-surfaces-per-mesh limit (`MAX_MESH_SURFACES`), which silently
+  dropped new surfaces and left permanent holes. Smaller chunks plus a
+  consistency guard fixed this.
+
+## Validation
+
+- Measured SDF gradient: 0.787 (must stay ≤ 1.0 for the distance guarantee).
+- Brute-force rejection audit: 1,194 of 2,000 random cubes rejected, **zero**
+  wrongly rejected.
+- Triangle counts are identical before and after every optimization.
+
+## Results with noise terrain (sustained 60 m/s flight)
+
+| Metric | Plane, original code | Noise, before fixes | Noise, all fixes |
+| --- | ---: | ---: | ---: |
+| Main-thread mean | ~7 ms | 29.3 ms | **6.4 ms** |
+| Main-thread p95 | ~14 ms | 86.3 ms | **11.4 ms** |
+| Worst frame | ~32 ms | 144.4 ms | **15.5 ms** |
+| Backlog drain after flight | none | 16.7 s | **0.04 s** |
+| Teleport settle | 0.4–0.7 s | 5–25 s | **2.6–4.0 s** |
+
+World totals with noise terrain: ~343k–588k triangles, 100–197 active chunks,
+12–20 MiB position-only vertex data.
+
+**60 FPS is plausible with dense terrain without a native mesher**: the mean
+leaves ~10 ms of frame budget for rendering and gameplay. Rendering/GPU cost
+is still unmeasured (the benchmark is headless).
+
+## Deferred-swap experiment (not merged)
+
+A deferred-swap prototype (keep stale surfaces visible until replacements are
+meshed, eliminating transition holes) was implemented and worked correctly,
+but its retirement bookkeeping cost too much main-thread time: sustained
+flight regressed to 12.4 ms mean / 27.5 ms p95, with 20–35 ms spikes around
+large LOD transitions. The attempt was reverted; no deferred-swap code is in
+this revision. A future attempt should batch retirement work spatially and
+only where jobs actually finished.
+
+## Remaining work, updated priorities
+
+1. Cross-LOD seams (unchanged; required before real terrain; visual issue).
+2. Indexed meshes plus worker-generated normals/UVs (memory and vertex cost).
+3. Deferred swaps for hole-free LOD transitions (see above).
+4. Teleport settle of a few seconds still causes visible LOD catch-up.
+5. Re-run the benchmark with the production SDF; measure rendered frame rate.
+6. Consider a native mesher only if real terrain demands more headroom.
