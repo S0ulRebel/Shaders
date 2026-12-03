@@ -251,21 +251,43 @@ World totals with noise terrain: ~343k–588k triangles, 100–197 active chunks
 leaves ~10 ms of frame budget for rendering and gameplay. Rendering/GPU cost
 is still unmeasured (the benchmark is headless).
 
-## Deferred-swap experiment (not merged)
+## Deferred-swap implementation
 
-A deferred-swap prototype (keep stale surfaces visible until replacements are
-meshed, eliminating transition holes) was implemented and worked correctly,
-but its retirement bookkeeping cost too much main-thread time: sustained
-flight regressed to 12.4 ms mean / 27.5 ms p95, with 20–35 ms spikes around
-large LOD transitions. The attempt was reverted; no deferred-swap code is in
-this revision. A future attempt should batch retirement work spatially and
-only where jobs actually finished.
+The builder keeps outgoing non-empty surfaces visible until every current leaf
+covering their bounds has finished meshing. Unfinished-work counters are tracked
+per render chunk, so retirement checks run only for spatially affected stale
+surfaces rather than scanning the whole deferred set after every update.
+
+When a stale leaf becomes ready, a localized octree traversal collects its exact
+replacement coverage. Replacement uploads and stale-surface removals are queued
+together, with removals processed before additions inside each render chunk.
+Empty replacement leaves count as completed coverage.
+
+The benchmark asserts that readiness counters, deferred results, and stale
+surfaces all drain after settling. It also records peak stale-surface and
+deferred-result counts so their memory and bookkeeping costs can be evaluated.
+Dirty operations are grouped by render chunk before upload, avoiding a
+dirty-leaves × dirty-chunks scan during large swaps.
+
+All settlement assertions passed, no surface-limit errors occurred, and final
+triangle counts matched the baseline at every tested camera position. Two short
+paired continuous-flight comparisons produced these ranges:
+
+| Main-thread metric | Baseline | Deferred swaps |
+| --- | ---: | ---: |
+| Mean | 6.68–7.00 ms | 8.04–8.11 ms |
+| p95 | 12.41–13.35 ms | 14.40–17.53 ms |
+
+The deferred runs held at most 249–343 stale surfaces and 430–562 finished
+results awaiting swaps. Machine load caused substantial timing variation during
+longer runs, so these figures are engineering checks, not rigorous benchmarks.
+The headless test does not measure rendering or isolate specific visual artifacts.
+A subsequent manual run in Godot was reported as satisfactory.
 
 ## Remaining work, updated priorities
 
 1. Cross-LOD seams (unchanged; required before real terrain; visual issue).
 2. Indexed meshes plus worker-generated normals/UVs (memory and vertex cost).
-3. Deferred swaps for hole-free LOD transitions (see above).
-4. Teleport settle of a few seconds still causes visible LOD catch-up.
-5. Re-run the benchmark with the production SDF; measure rendered frame rate.
-6. Consider a native mesher only if real terrain demands more headroom.
+3. Teleport settle of a few seconds still causes visible LOD catch-up.
+4. Re-run the benchmark with the production SDF; measure rendered frame rate.
+5. Consider a native mesher only if real terrain demands more headroom.

@@ -26,6 +26,27 @@ static func child_bounds(parent: AABB, index: int) -> AABB:
 	return AABB(parent.position + offset, half)
 
 
+## True when two boxes overlap by positive volume. Merely touching faces do not count.
+static func overlaps_volume(a: AABB, b: AABB) -> bool:
+	return (
+		a.position.x < b.end.x and a.end.x > b.position.x
+		and a.position.y < b.end.y and a.end.y > b.position.y
+		and a.position.z < b.end.z and a.end.z > b.position.z
+	)
+
+
+## Appends only leaves that overlap [param area], pruning unrelated subtrees.
+func collect_leaves_overlapping(area: AABB, out: Array[LodNode]) -> void:
+	if not overlaps_volume(bounds, area):
+		return
+	if children.is_empty():
+		out.append(self)
+		return
+
+	for child in children:
+		child.collect_leaves_overlapping(area, out)
+
+
 ## Splits or merges this cube and its children for a camera at [param point].
 ## A cube splits when the closest point of the cube is nearer to the camera than
 ## [param k] × its edge length.

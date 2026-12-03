@@ -122,6 +122,7 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 		process_calls += 1
 		await create_timer(0.001).timeout
 
+	_assert_no_deferred_work_left()
 	var settle_ms := float(Time.get_ticks_usec() - settle_start) / 1000.0
 	var vertices := 0
 	for instance: MeshInstance3D in _view._instances.values():
@@ -164,6 +165,8 @@ func _benchmark_continuous_movement() -> void:
 	var durations: Array[float] = []
 	var max_jobs := 0
 	var max_pending := 0
+	var max_stale := 0
+	var max_deferred := 0
 	var movement_start := Time.get_ticks_usec()
 	for step in 600:
 		_camera.global_position = start_position + Vector3(step, 0.0, 0.0)
@@ -172,8 +175,9 @@ func _benchmark_continuous_movement() -> void:
 		_builder._process(0.0)
 		durations.append(float(Time.get_ticks_usec() - frame_start) / 1000.0)
 		max_jobs = maxi(max_jobs, _builder._jobs.size())
-		var pending: int = _octree._leaves.size() - _builder._built_by_leaf.size()
-		max_pending = maxi(max_pending, pending)
+		max_pending = maxi(max_pending, _count_pending_current_leaves())
+		max_stale = maxi(max_stale, _builder._stale_chunks_by_leaf.size())
+		max_deferred = maxi(max_deferred, _builder._pending_vertices.size())
 		await create_timer(1.0 / 60.0).timeout
 	var movement_ms := float(Time.get_ticks_usec() - movement_start) / 1000.0
 
@@ -182,16 +186,32 @@ func _benchmark_continuous_movement() -> void:
 		_builder._process(0.0)
 		await create_timer(0.001).timeout
 	var drain_ms := float(Time.get_ticks_usec() - drain_start) / 1000.0
+	_assert_no_deferred_work_left()
 
 	durations.sort()
 	var total := 0.0
 	for duration in durations:
 		total += duration
-	print("CONTINUOUS_60M_S frames=%d wall_ms=%.3f main_mean_ms=%.3f main_p95_ms=%.3f main_max_ms=%.3f max_jobs=%d max_pending=%d drain_ms=%.3f final_leaves=%d" % [
+	print("CONTINUOUS_60M_S frames=%d wall_ms=%.3f main_mean_ms=%.3f main_p95_ms=%.3f main_max_ms=%.3f max_jobs=%d max_pending=%d max_stale=%d max_deferred=%d drain_ms=%.3f final_leaves=%d" % [
 		durations.size(), movement_ms, total / durations.size(),
 		durations[int(durations.size() * 0.95)], durations[-1], max_jobs, max_pending,
-		drain_ms, _octree._leaves.size(),
+		max_stale, max_deferred, drain_ms, _octree._leaves.size(),
 	])
+
+
+func _count_pending_current_leaves() -> int:
+	var pending := 0
+	for leaf: LodNode in _octree._leaves:
+		if not _builder._built_by_leaf.has(leaf):
+			pending += 1
+	return pending
+
+
+func _assert_no_deferred_work_left() -> void:
+	assert(_builder._jobs.is_empty(), "Mesh jobs remained after settling.")
+	assert(_builder._unbuilt_by_chunk.is_empty(), "Chunk readiness counters did not drain.")
+	assert(_builder._pending_vertices.is_empty(), "Finished replacement surfaces were never activated.")
+	assert(_builder._stale_chunks_by_leaf.is_empty(), "Stale surfaces remained after settling.")
 
 
 func _benchmark_octree_updates() -> void:

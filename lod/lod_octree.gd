@@ -47,6 +47,14 @@ func _get_configuration_warnings() -> PackedStringArray:
 	return warnings
 
 
+## Returns current leaves overlapping [param area] without scanning unrelated regions.
+func get_leaves_overlapping(area: AABB) -> Array[LodNode]:
+	var overlapping: Array[LodNode] = []
+	if _root != null:
+		_root.collect_leaves_overlapping(area, overlapping)
+	return overlapping
+
+
 func _on_camera_tracker_moved(camera_position: Vector3) -> void:
 	if not _root.update(camera_position, k, max_depth):
 		return  # No split or merge: keep the cached leaves and stay quiet.
