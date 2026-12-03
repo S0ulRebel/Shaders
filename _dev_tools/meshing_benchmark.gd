@@ -145,15 +145,16 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 			index_count += (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size()
 
 	print(
-		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d unique_vertices=%d triangles=%d position_MiB=%.3f normal_MiB=%.3f index_MiB=%.3f indexed_payload_MiB=%.3f total_payload_MiB=%.3f" % [
+		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d unique_vertices=%d triangles=%d position_MiB=%.3f normal_MiB=%.3f uv_MiB=%.3f index_MiB=%.3f indexed_payload_MiB=%.3f total_payload_MiB=%.3f" % [
 			str(camera_position), _octree._leaves.size(), str(depth_counts), surface_leaves,
 			pending, octree_ms, settle_ms, builder_total_ms, builder_max_ms, process_calls,
 			_view._instances.size(), vertices, index_count / 3,
 			vertices * 12.0 / 1048576.0,
 			vertices * 12.0 / 1048576.0,
+			vertices * 8.0 / 1048576.0,
 			index_count * 4.0 / 1048576.0,
 			(vertices * 12.0 + index_count * 4.0) / 1048576.0,
-			(vertices * 24.0 + index_count * 4.0) / 1048576.0,
+			(vertices * 32.0 + index_count * 4.0) / 1048576.0,
 		]
 	)
 
@@ -183,13 +184,14 @@ func _benchmark_cell_scaling() -> void:
 			index_count = 0 if arrays.is_empty() else (
 				arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
 			).size()
-		print("CELLS %d repetitions_ms=%s unique_vertices=%d triangles=%d position_KiB=%.3f normal_KiB=%.3f index_KiB=%.3f" % [
+		print("CELLS %d repetitions_ms=%s unique_vertices=%d triangles=%d position_KiB=%.3f normal_KiB=%.3f uv_KiB=%.3f index_KiB=%.3f" % [
 			cells,
 			str(durations),
 			vertices,
 			index_count / 3,
 			vertices * 12.0 / 1024.0,
 			vertices * 12.0 / 1024.0,
+			vertices * 8.0 / 1024.0,
 			index_count * 4.0 / 1024.0,
 		])
 
@@ -266,13 +268,26 @@ func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, norm
 	assert(indices.size() % 3 == 0, "Indices do not form complete triangles.")
 	assert(arrays[Mesh.ARRAY_NORMAL] != null,
 		"Normals are missing from the worker result.")
-	assert(arrays[Mesh.ARRAY_TEX_UV] == null,
-		"UVs belong to a later stage.")
+	assert(arrays[Mesh.ARRAY_TEX_UV] != null,
+		"UVs are missing from the worker result.")
 
 	var normals := arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array
 	assert(normals.size() == vertices.size(), "Normals and vertices differ in length.")
 	for i in normals.size():
 		assert(absf(normals[i].length() - 1.0) < 1e-3, "Normal is not unit length.")
+
+	# UVs must equal normalized world-space XZ recomputed from each vertex
+	# position: the whole world spans [0, 1]^2, centred on the origin.
+	var uvs := arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array
+	assert(uvs.size() == vertices.size(), "UVs and vertices differ in length.")
+	var world_size := _octree.world.size
+	var half_world := world_size * 0.5
+	for i in uvs.size():
+		var expected := Vector2(vertices[i].x + half_world, vertices[i].z + half_world) / world_size
+		assert(uvs[i].distance_to(expected) < 1e-4,
+			"UV does not match normalized world-space XZ.")
+		assert(uvs[i].x >= 0.0 and uvs[i].x <= 1.0 and uvs[i].y >= 0.0 and uvs[i].y <= 1.0,
+			"UV lies outside [0, 1].")
 
 	# Orientation: normals must agree with the outward SDF gradient at the
 	# same smoothing scale they were generated with. Coarse leaves intentionally

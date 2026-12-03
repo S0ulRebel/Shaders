@@ -540,3 +540,54 @@ Worker-generated UVs only, starting with normalized world-space XZ mapping.
 Do not recombine with the normals stage. Commit and push only on explicit
 request; `level/world.tscn` (camera transform and the user's lighting edits)
 stays out of commits.
+
+---
+
+# Update: 2026-12-03 (evening) — worker-generated UVs
+
+## Implementation
+
+- `LeafMesher.build` appends `Mesh.ARRAY_TEX_UV` for every unique vertex:
+  `uv = (point.xz + world_size / 2) / world_size`. The whole world spans
+  `[0, 1]^2`, centred on the origin. World-derived UVs are continuous across
+  leaves and LOD levels and stay fixed when a leaf remeshes at another depth.
+  Materials control tiling through `uv1_scale`.
+- World size reaches workers as an immutable per-job float snapshot
+  (`LeafMeshJob._world_size`, taken from `octree.world.size`); workers never
+  touch the octree or the `WorldSettings` resource. The defaulted
+  `world_size = 4096.0` parameter keeps two-argument callers working.
+- No triplanar mapping, no UV2, no live `WorldSettings.size` change handling.
+  Normals and geometry code are unchanged.
+
+## Validation
+
+- The benchmark asserts UVs exist, match vertex count, lie inside `[0, 1]`,
+  and equal the mapping recomputed from every vertex position (formula-level
+  validation, not self-consistency). Normal and geometry checks are unchanged.
+- Two complete benchmark runs passed every assertion with zero script errors.
+  Triangle counts, unique vertices, and position/normal/index payload are
+  identical to the normals stage at every camera position. The only payload
+  change is +8 bytes per unique vertex; origin total payload including UVs is
+  16.685 MiB (326,332 unique vertices, 587,732 triangles).
+
+## Results (two runs, noise terrain, 128 m chunks)
+
+| Metric | Normals runs | UV run 1 | UV run 2 |
+| --- | ---: | ---: | ---: |
+| Continuous-flight main-thread mean | 7.35–7.54 ms | 5.86 ms | 5.70 ms |
+| Continuous-flight main-thread p95 | 13.62–13.82 ms | 10.69 ms | 10.23 ms |
+| Backlog drain after flight | 1.74–1.91 s | 1.41 s | 1.37 s |
+| Cell scaling, 16 cells, mean | 11.76–14.58 ms | 14.89 ms | 11.25 ms |
+| Cell scaling, 32 cells, mean | 76.42–92.98 ms | 77.50 ms | 66.41 ms |
+
+UV generation is one `Vector2` per unique vertex, so its direct cost is
+negligible; run-to-run machine-load variation still dominates the timings.
+Rendering with a textured material and a manual visual check remain pending.
+
+## Remaining work after this stage
+
+1. Cross-LOD seams (required before real terrain; visual issue).
+2. Teleport settle of a few seconds still causes visible LOD catch-up.
+3. Triplanar mapping, as a separate stage if texturing requires it.
+4. Re-run the benchmark with the production SDF; measure rendered frame rate.
+5. Consider a native mesher only if real terrain demands more headroom.

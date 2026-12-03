@@ -15,7 +15,7 @@ enum NormalCalculationMethod {
 ## An empty Array means no surface. Three consecutive indices form one triangle.
 ## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
 ## the same count, so big leaves get big triangles and small leaves get small ones.
-static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculationMethod.GRADIENT) -> Array:
+static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculationMethod.GRADIENT, world_size: float = 4096.0) -> Array:
 	if _is_too_far_from_surface(bounds):
 		return []
 
@@ -37,7 +37,13 @@ static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculati
 
 	var vertices := PackedVector3Array()
 	var normals := PackedVector3Array()
+	var uvs := PackedVector2Array()
 	var indices := PackedInt32Array()
+
+	# UVs are normalized world-space XZ: the whole world spans [0, 1]^2.
+	# World-derived UVs are continuous across leaves and LOD levels, and stay
+	# fixed when a leaf remeshes at another depth. Materials tile via uv1_scale.
+	var half_world := world_size * 0.5
 
 	# A grid edge is identified by its two flattened sample endpoints.
 	# Sorting the endpoints gives every cell sharing that edge the same key.
@@ -109,6 +115,7 @@ static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculati
 								corner_values[corner_a], corner_values[corner_b]
 							)
 							vertices.append(point)
+							uvs.append(Vector2(point.x + half_world, point.z + half_world) / world_size)
 							if normal_method == NormalCalculationMethod.GRADIENT:
 								normals.append(_gradient_normal(point, cell_size * 0.5))
 							else:
@@ -126,6 +133,7 @@ static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculati
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
 	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_TEX_UV] = uvs
 	arrays[Mesh.ARRAY_INDEX] = indices
 	return arrays
 

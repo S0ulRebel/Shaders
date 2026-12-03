@@ -287,7 +287,7 @@ func _pump_jobs() -> void:
 		if batch.is_empty():
 			return
 
-		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method)
+		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method, octree.world.size)
 		for leaf in batch:
 			_inflight_generation[leaf] = _generation
 		job.start()
