@@ -8,6 +8,10 @@
 [ext_resource type="Script" uid="uid://dioimtrunm57t" path="res://lod/octree_debug_view.gd" id="6_xqm8g"]
 [ext_resource type="Script" uid="uid://bgeh7kidqpca3" path="res://terrain/terrain_mesh_builder.gd" id="7_riu67"]
 
+[sub_resource type="StandardMaterial3D" id="StandardMaterial3D_hgl4k"]
+cull_mode = 2
+albedo_color = Color(0.76, 0.76, 0.6156, 1)
+
 [node name="World" type="Node3D" unique_id=1052600401]
 
 [node name="Terrain" parent="." unique_id=1746951378 instance=ExtResource("1_terrn")]
@@ -32,6 +36,7 @@ octree = NodePath("../LodOctree")
 [node name="TerrainMeshView" type="Node3D" parent="." unique_id=296184216 node_paths=PackedStringArray("builder")]
 script = ExtResource("6_hx6qw")
 builder = NodePath("../TerrainMeshBuilder")
+terrain_material = SubResource("StandardMaterial3D_hgl4k")
 
 [node name="TerrainMeshBuilder" type="Node" parent="." unique_id=536928098 node_paths=PackedStringArray("octree")]
 script = ExtResource("7_riu67")
