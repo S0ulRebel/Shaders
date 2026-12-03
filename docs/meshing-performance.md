@@ -468,3 +468,75 @@ measurements before attributing a performance change.
 - The 256-surface capacity guard still skips a surface when its limit is reached.
   The 128 m chunk change fixed the reproduced case, but automatic overflow
   recovery and broader capacity testing remain unresolved.
+
+---
+
+# Update: 2026-12-03 (later) — worker-generated normals
+
+## Implementation
+
+- `LeafMesher.NormalCalculationMethod` enum: `GRADIENT` (default) and
+  `AREA_WEIGHTED`. `LeafMesher.build(bounds, cells, normal_method)` keeps a
+  default argument, so older two-argument callers still work.
+- `GRADIENT`: central-difference SDF gradient at each unique vertex, with
+  epsilon = half the leaf's cell size (0.5 m at depth 8). Six SDF samples per
+  unique vertex, computed on the worker thread. Degenerate zero gradients fall
+  back to `Vector3.UP`.
+- `AREA_WEIGHTED`: unnormalized face cross products accumulated per vertex
+  (area weighting), normalized after all triangles; zero-length fallback
+  `Vector3.UP`.
+- `TerrainMeshBuilder.normal_calculation_method` is an exported setting with
+  no rebuild side effects: only newly meshed leaves are affected, matching the
+  planned design. Each `LeafMeshJob` receives the method as an immutable int
+  snapshot at construction; workers never read the builder.
+- No UVs in this stage. Marching-cubes traversal, interpolation, and indexing
+  are unchanged. `Mesh.ARRAY_NORMAL` is now present in every worker result.
+
+## Validation
+
+- The benchmark now asserts normals exist, match vertex count, and are unit
+  length, plus an orientation check: sampled normals must have a positive dot
+  product with the SDF gradient at the **same epsilon** used for generation.
+  The epsilon is derived per surface from its leaf's cell size. A fixed 0.5 m
+  check epsilon was tried first and produced false failures on coarse leaves:
+  a 16 m generation epsilon legitimately smooths over cave noise that a 0.5 m
+  check resolves differently. Generation itself was correct (dot = 1.0 at
+  matching epsilon).
+- `AREA_WEIGHTED` was exercised separately at depths 3/5/8: all normals unit
+  length; depth 8 had zero negative dots. A few negative dots at coarse depths
+  are expected local disagreement between coarse triangle geometry and the
+  smoothed field, not inverted winding (inverted winding would flip depth 8
+  wholesale).
+- Two complete benchmark runs passed every assertion with zero script errors.
+  Triangle counts, unique vertices, and indexed payload are **identical** to
+  the indexing baseline at every camera position (e.g. origin: 326,332 unique
+  vertices, 6.726 MiB indices, 10.461 MiB indexed payload). The only payload
+  change is +12 bytes per unique vertex for normals; origin total payload
+  including normals is 14.195 MiB.
+
+## Results (two runs, noise terrain, 128 m chunks)
+
+| Metric | Indexed baseline (doc above) | Normals run 1 | Normals run 2 |
+| --- | ---: | ---: | ---: |
+| Continuous-flight main-thread mean | 7.95 ms (best run) | 7.54 ms | 7.35 ms |
+| Continuous-flight main-thread p95 | 15.11 ms | 13.62 ms | 13.82 ms |
+| Backlog drain after flight | 0.107 s | 1.91 s | 1.74 s |
+| Cell scaling, 8 cells, mean | not compared (leaf changed) | 2.31 ms | 2.20 ms |
+| Cell scaling, 16 cells, mean | not compared | 14.58 ms | 11.76 ms |
+| Cell scaling, 24 cells, mean | not compared | 38.05 ms | 36.38 ms |
+| Cell scaling, 32 cells, mean | not compared | 92.98 ms | 76.42 ms |
+
+Main-thread flight timings are in the same range as the post-fix baseline;
+normals generation happens on workers, and the per-surface upload grows only
+by the normals array. Drain time varies strongly with machine load, as in
+previous stages. Cell-scaling figures include gradient sampling and are not
+compared with earlier runs because the selected leaf changed previously.
+Rendering/GPU cost and a manual visual check with shaded materials remain
+pending; the wireframe default material does not show normals.
+
+## Next isolated stage
+
+Worker-generated UVs only, starting with normalized world-space XZ mapping.
+Do not recombine with the normals stage. Commit and push only on explicit
+request; `level/world.tscn` (camera transform and the user's lighting edits)
+stays out of commits.

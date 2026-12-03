@@ -127,23 +127,33 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 	var settle_ms := float(Time.get_ticks_usec() - settle_start) / 1000.0
 	var vertices := 0
 	var index_count := 0
-	for instance: MeshInstance3D in _view._instances.values():
+	for chunk_key: Vector3i in _view._instances:
+		var instance: MeshInstance3D = _view._instances[chunk_key]
 		if instance.mesh == null:
 			continue
+		# Surface N belongs to leaves[N]; the leaf's cell size determines the
+		# epsilon its GRADIENT normals were generated with.
+		var leaves: Array = _builder._leaves_by_chunk.get(chunk_key, [])
 		for surface in instance.mesh.get_surface_count():
 			var arrays := instance.mesh.surface_get_arrays(surface)
-			_validate_indexed_arrays(arrays)
+			var normal_epsilon := 0.5
+			if surface < leaves.size():
+				var leaf := leaves[surface] as LodNode
+				normal_epsilon = leaf.bounds.size.x / _builder.cells_per_edge * 0.5
+			_validate_indexed_arrays(arrays, true, normal_epsilon)
 			vertices += (arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array).size()
 			index_count += (arrays[Mesh.ARRAY_INDEX] as PackedInt32Array).size()
 
 	print(
-		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d unique_vertices=%d triangles=%d position_MiB=%.3f index_MiB=%.3f indexed_payload_MiB=%.3f" % [
+		"POSITION %s leaves=%d depths=%s surface=%d pending=%d octree_ms=%.3f settle_ms=%.3f builder_total_ms=%.3f builder_max_ms=%.3f process_calls=%d chunks=%d unique_vertices=%d triangles=%d position_MiB=%.3f normal_MiB=%.3f index_MiB=%.3f indexed_payload_MiB=%.3f total_payload_MiB=%.3f" % [
 			str(camera_position), _octree._leaves.size(), str(depth_counts), surface_leaves,
 			pending, octree_ms, settle_ms, builder_total_ms, builder_max_ms, process_calls,
 			_view._instances.size(), vertices, index_count / 3,
 			vertices * 12.0 / 1048576.0,
+			vertices * 12.0 / 1048576.0,
 			index_count * 4.0 / 1048576.0,
 			(vertices * 12.0 + index_count * 4.0) / 1048576.0,
+			(vertices * 24.0 + index_count * 4.0) / 1048576.0,
 		]
 	)
 
@@ -165,18 +175,20 @@ func _benchmark_cell_scaling() -> void:
 			var start := Time.get_ticks_usec()
 			var arrays := LeafMesher.build(sample_leaf.bounds, cells)
 			durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
-			_validate_indexed_arrays(arrays, false)
+			_validate_indexed_arrays(arrays, false,
+				sample_leaf.bounds.size.x / cells * 0.5)
 			vertices = 0 if arrays.is_empty() else (
 				arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 			).size()
 			index_count = 0 if arrays.is_empty() else (
 				arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
 			).size()
-		print("CELLS %d repetitions_ms=%s unique_vertices=%d triangles=%d position_KiB=%.3f index_KiB=%.3f" % [
+		print("CELLS %d repetitions_ms=%s unique_vertices=%d triangles=%d position_KiB=%.3f normal_KiB=%.3f index_KiB=%.3f" % [
 			cells,
 			str(durations),
 			vertices,
 			index_count / 3,
+			vertices * 12.0 / 1024.0,
 			vertices * 12.0 / 1024.0,
 			index_count * 4.0 / 1024.0,
 		])
@@ -238,7 +250,7 @@ func _assert_no_deferred_work_left() -> void:
 	assert(_builder._stale_chunks_by_leaf.is_empty(), "Stale surfaces remained after settling.")
 
 
-func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true) -> void:
+func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, normal_epsilon: float = 0.5) -> void:
 	if arrays.is_empty():
 		assert(not require_vertices, "Empty surfaces should not be uploaded.")
 		return
@@ -252,10 +264,24 @@ func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true) -> v
 	assert(vertices.is_empty() == indices.is_empty(),
 		"Vertices and indices must be empty together.")
 	assert(indices.size() % 3 == 0, "Indices do not form complete triangles.")
-	assert(arrays[Mesh.ARRAY_NORMAL] == null,
-		"Normals were added in the indexing-only stage.")
+	assert(arrays[Mesh.ARRAY_NORMAL] != null,
+		"Normals are missing from the worker result.")
 	assert(arrays[Mesh.ARRAY_TEX_UV] == null,
-		"UVs were added in the indexing-only stage.")
+		"UVs belong to a later stage.")
+
+	var normals := arrays[Mesh.ARRAY_NORMAL] as PackedVector3Array
+	assert(normals.size() == vertices.size(), "Normals and vertices differ in length.")
+	for i in normals.size():
+		assert(absf(normals[i].length() - 1.0) < 1e-3, "Normal is not unit length.")
+
+	# Orientation: normals must agree with the outward SDF gradient at the
+	# same smoothing scale they were generated with. Coarse leaves intentionally
+	# smooth over cave noise that a fine epsilon would resolve differently.
+	# Sampling every Nth vertex keeps this check cheap on large surfaces.
+	var stride := maxi(1, vertices.size() / 64)
+	for i in range(0, vertices.size(), stride):
+		var gradient := LeafMesher._gradient_normal(vertices[i], normal_epsilon)
+		assert(normals[i].dot(gradient) > 0.0, "Normal points against the SDF gradient.")
 
 	var used_vertices := PackedByteArray()
 	used_vertices.resize(vertices.size())

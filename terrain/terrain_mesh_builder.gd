@@ -27,6 +27,10 @@ const RENDER_CHUNK_DEPTH := 5  # 128 m chunks: keeps leaf surfaces below Godot's
 		cells_per_edge = value
 		_rebuild_all()
 
+## Normals method for newly generated leaves. Changing this does not rebuild
+## already-cached meshes; it takes effect as leaves are (re)meshed.
+@export var normal_calculation_method: LeafMesher.NormalCalculationMethod = LeafMesher.NormalCalculationMethod.GRADIENT
+
 ## Leaves from the latest octree update.
 var _leaves: Array[LodNode] = []
 var _current_leaves: Dictionary[LodNode, bool] = {}
@@ -283,7 +287,7 @@ func _pump_jobs() -> void:
 		if batch.is_empty():
 			return
 
-		var job := LeafMeshJob.new(batch, cells_per_edge, _generation)
+		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method)
 		for leaf in batch:
 			_inflight_generation[leaf] = _generation
 		job.start()

@@ -4,12 +4,18 @@ extends RefCounted
 ## Runs marching cubes for one octree leaf and returns ArrayMesh-compatible arrays.
 ## Safe to run on a worker thread: it touches no nodes and creates no GPU resources.
 
+## How vertex normals are produced for newly meshed leaves.
+enum NormalCalculationMethod {
+	GRADIENT,      ## Central-difference SDF gradient per vertex (smooth, default).
+	AREA_WEIGHTED, ## Area-weighted average of adjacent face normals.
+}
+
 ## Returns indexed triangle positions of the surface inside [param bounds].
 ## Vertices on the same grid edge are deduplicated within this leaf.
 ## An empty Array means no surface. Three consecutive indices form one triangle.
 ## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
 ## the same count, so big leaves get big triangles and small leaves get small ones.
-static func build(bounds: AABB, cells: int) -> Array:
+static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculationMethod.GRADIENT) -> Array:
 	if _is_too_far_from_surface(bounds):
 		return []
 
@@ -30,6 +36,7 @@ static func build(bounds: AABB, cells: int) -> Array:
 	])
 
 	var vertices := PackedVector3Array()
+	var normals := PackedVector3Array()
 	var indices := PackedInt32Array()
 
 	# A grid edge is identified by its two flattened sample endpoints.
@@ -97,21 +104,62 @@ static func build(bounds: AABB, cells: int) -> Array:
 						if vertex_index == -1:
 							vertex_index = vertices.size()
 							edge_vertices[edge_key] = vertex_index
-							vertices.append(_point_on_edge(
+							var point := _point_on_edge(
 								corner_points[corner_a], corner_points[corner_b],
 								corner_values[corner_a], corner_values[corner_b]
-							))
+							)
+							vertices.append(point)
+							if normal_method == NormalCalculationMethod.GRADIENT:
+								normals.append(_gradient_normal(point, cell_size * 0.5))
+							else:
+								normals.append(Vector3.ZERO)  # Accumulated after all triangles.
 
 						cell_edge_vertices[edge_number] = vertex_index
 
 					indices.append(vertex_index)
 					i += 1
 
+	if normal_method == NormalCalculationMethod.AREA_WEIGHTED:
+		_accumulate_area_weighted_normals(vertices, indices, normals)
+
 	var arrays: Array = []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = vertices
+	arrays[Mesh.ARRAY_NORMAL] = normals
 	arrays[Mesh.ARRAY_INDEX] = indices
 	return arrays
+
+
+## Outward surface normal from the SDF gradient at [param point].
+## The SDF is negative in rock and positive in air, so the gradient points
+## out of the surface. Central differences with half-cell spacing.
+static func _gradient_normal(point: Vector3, h: float) -> Vector3:
+	var gradient := Vector3(
+		TerrainSdf.sample(point + Vector3(h, 0, 0)) - TerrainSdf.sample(point - Vector3(h, 0, 0)),
+		TerrainSdf.sample(point + Vector3(0, h, 0)) - TerrainSdf.sample(point - Vector3(0, h, 0)),
+		TerrainSdf.sample(point + Vector3(0, 0, h)) - TerrainSdf.sample(point - Vector3(0, 0, h))
+	)
+	if gradient.length_squared() < 1e-12:
+		return Vector3.UP  # Degenerate flat spot; arbitrary but unit length.
+	return gradient.normalized()
+
+
+## Sums unnormalized face cross products into each vertex (the cross product's
+## length is twice the face area, giving area weighting for free), then normalizes.
+static func _accumulate_area_weighted_normals(
+	vertices: PackedVector3Array, indices: PackedInt32Array, normals: PackedVector3Array
+) -> void:
+	for i in range(0, indices.size(), 3):
+		var a := indices[i]
+		var b := indices[i + 1]
+		var c := indices[i + 2]
+		var face := (vertices[b] - vertices[a]).cross(vertices[c] - vertices[a])
+		normals[a] += face
+		normals[b] += face
+		normals[c] += face
+	for i in normals.size():
+		var n := normals[i]
+		normals[i] = n.normalized() if n.length_squared() > 1e-12 else Vector3.UP
 
 
 ## True when the surface cannot pass through the cube, so the cube can be skipped.
