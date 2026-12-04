@@ -660,3 +660,52 @@ total payload 16.685 → 19.252 MiB. Other positions grew similarly (up to
 4. All six faces plus edge/corner configurations; full benchmark and visual
    check, including whether edge/corner balancing is needed.
 `level/world.tscn` remains excluded from commits.
+
+---
+
+# Update: 2026-12-04 (later) — sub-stage 2: neighbor-depth snapshots
+
+## Implementation
+
+- `LodOctree.get_face_neighbor_depths(bounds)` returns the coarsest
+  face-neighbor leaf depth per `FACE_DIRECTIONS` face (6 ints, -1 at the
+  world boundary). "Coarsest" suffices: the fine side only needs to know
+  whether a coarse neighbor exists; balancing guarantees it is exactly one
+  level coarser.
+- `TerrainMeshBuilder._pump_jobs` computes one snapshot per newly batched
+  leaf on the main thread. `LeafMeshJob` stores them as
+  `_neighbor_depths_by_leaf` (immutable, parallel to `leaves`) and passes
+  them into `LeafMesher.build`, whose new defaulted `neighbor_depths`
+  parameter is intentionally unused until sub-stage 3.
+- No geometry code changed. Workers never touch the octree.
+
+## Validation (two runs, zero script errors)
+
+- The benchmark's per-position assertion now also checks every leaf's
+  snapshot: 6 entries, -1 exactly at world boundaries, coarsest depth never
+  below `leaf.depth - 1`, and never above the finest probed depth.
+  8/8 positions passed in both runs.
+- Geometry is identical to sub-stage 1 at every position (e.g. origin:
+  2,535 leaves, 677,166 triangles, 376,915 unique vertices).
+
+## Measured snapshot cost (two consistent runs)
+
+| Metric | Sub-stage 1 | Snapshot run 1 | Snapshot run 2 |
+| --- | ---: | ---: | ---: |
+| Octree 200-step mean | 9.5–9.9 ms | 11.90 ms | 12.77 ms |
+| Flight main-thread mean | 7.91–7.95 ms | 11.62 ms | 11.60 ms |
+| Flight main-thread p95 | 17.96–18.72 ms | 30.82 ms | 29.39 ms |
+| Backlog drain after flight | 0.28–0.34 s | 1.66 s | 1.65 s |
+
+The ~3.7 ms flight mean increase is consistent across runs and is attributed
+to the six main-thread face probes per newly batched leaf (hundreds of new
+leaves per frame during flight). This is plumbing sub-stage 3 needs anyway,
+but it is now the largest identified main-thread overhead. If measurements
+after transition cells still show it, the candidate optimization is caching
+neighbor relationships during the octree update instead of probing per batch.
+
+## Next isolated sub-stages
+
+3. Transition cells on one face (+X), validated against reference data.
+4. All six faces plus edge/corner configurations; full benchmark and visual
+   check, including whether edge/corner balancing is needed.

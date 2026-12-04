@@ -20,12 +20,17 @@ var _normal_method: int  # Immutable snapshot taken when the job is created.
 var _world_size: float   # Immutable snapshot taken when the job is created.
 var _task_id := -1
 
+## Coarsest face-neighbor depth per leaf and face, in the same order as
+## [member leaves]. Immutable main-thread snapshot; workers never touch the octree.
+var _neighbor_depths_by_leaf: Array[PackedInt32Array] = []
 
-func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int, normal_method: int, world_size: float) -> void:
+
+func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int, normal_method: int, world_size: float, neighbor_depths: Array[PackedInt32Array]) -> void:
 	leaves = batch_leaves.duplicate()
 	_cells = cells
 	_normal_method = normal_method
 	_world_size = world_size
+	_neighbor_depths_by_leaf = neighbor_depths
 	generation = job_generation
 	for leaf in leaves:
 		_bounds_by_leaf.append(leaf.bounds)
@@ -50,4 +55,4 @@ func finish() -> void:
 ## Runs on a worker thread: touches no nodes and creates no GPU resources.
 func _run() -> void:
 	for index in _bounds_by_leaf.size():
-		arrays_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells, _normal_method, _world_size)
+		arrays_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells, _normal_method, _world_size, _neighbor_depths_by_leaf[index])

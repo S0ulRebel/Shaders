@@ -256,14 +256,25 @@ func _assert_no_deferred_work_left() -> void:
 
 ## Every leaf's face neighbors may be at most one depth level finer.
 ## Checking every leaf covers both directions: a much coarser neighbor would
-## fail its own check against this leaf.
+## fail its own check against this leaf. Also validates the per-leaf neighbor
+## snapshots: -1 only at the world boundary, coarsest never below leaf.depth-1
+## (the balance guarantee the mesher relies on), and consistent with probes.
 func _assert_balanced() -> void:
 	for leaf: LodNode in _octree._leaves:
-		for direction in LodOctree.FACE_DIRECTIONS:
+		var snapshot := _octree.get_face_neighbor_depths(leaf.bounds)
+		assert(snapshot.size() == 6, "Neighbor snapshot must have one entry per face.")
+		for i in 6:
+			var direction: Vector3i = LodOctree.FACE_DIRECTIONS[i]
 			var deepest := _octree._finest_leaf_depth_beyond_face(leaf.bounds, direction)
 			assert(deepest <= leaf.depth + 1,
 				"Leaf at depth %d borders a face neighbor at depth %d." % [leaf.depth, deepest])
-	print("BALANCE leaves=%d face_neighbors_within_one_level=ok" % _octree._leaves.size())
+			assert((deepest == -1) == (snapshot[i] == -1),
+				"Snapshot disagrees with probes about the world boundary.")
+			assert(snapshot[i] == -1 or snapshot[i] >= leaf.depth - 1,
+				"Snapshot found a neighbor more than one level coarser.")
+			assert(snapshot[i] <= deepest,
+				"Coarsest snapshot depth exceeds the finest probed depth.")
+	print("BALANCE leaves=%d face_neighbors_within_one_level=ok neighbor_snapshots=ok" % _octree._leaves.size())
 
 
 func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, normal_epsilon: float = 0.5) -> void:

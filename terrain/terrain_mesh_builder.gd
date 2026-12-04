@@ -287,7 +287,10 @@ func _pump_jobs() -> void:
 		if batch.is_empty():
 			return
 
-		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method, octree.world.size)
+		var neighbor_depths: Array[PackedInt32Array] = []
+		for leaf in batch:
+			neighbor_depths.append(octree.get_face_neighbor_depths(leaf.bounds))
+		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method, octree.world.size, neighbor_depths)
 		for leaf in batch:
 			_inflight_generation[leaf] = _generation
 		job.start()

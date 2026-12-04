@@ -115,6 +115,20 @@ func _finest_leaf_depth_beyond_face(bounds: AABB, direction: Vector3i) -> int:
 	return deepest
 
 
+## Coarsest face-neighbor leaf depth per FACE_DIRECTIONS face, snapped to the
+## current topology. -1 means the face is on the world boundary.
+## Balancing guarantees a coarse neighbor is exactly one level coarser.
+func get_face_neighbor_depths(bounds: AABB) -> PackedInt32Array:
+	var depths := PackedInt32Array()
+	depths.resize(6)
+	for i in 6:
+		var coarsest := 1 << 30
+		for leaf in _leaves_beyond_face(bounds, FACE_DIRECTIONS[i]):
+			coarsest = mini(coarsest, leaf.depth)
+		depths[i] = -1 if coarsest == 1 << 30 else coarsest
+	return depths
+
+
 ## Restores 2:1 face balance incrementally. Only splits during the distance
 ## update can create violations: a new leaf may be more than one level finer
 ## than a coarse face neighbor, so that neighbor must split. Merges are already

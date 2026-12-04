@@ -15,7 +15,10 @@ enum NormalCalculationMethod {
 ## An empty Array means no surface. Three consecutive indices form one triangle.
 ## [param cells] is the number of cells along each edge of the leaf. Every leaf gets
 ## the same count, so big leaves get big triangles and small leaves get small ones.
-static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculationMethod.GRADIENT, world_size: float = 4096.0) -> Array:
+## [param neighbor_depths] holds the coarsest face-neighbor depth per
+## LodOctree.FACE_DIRECTIONS face (-1 at the world boundary). Reserved for
+## Transvoxel transition cells in sub-stage 3; intentionally unused here.
+static func build(bounds: AABB, cells: int, normal_method: int = NormalCalculationMethod.GRADIENT, world_size: float = 4096.0, neighbor_depths: PackedInt32Array = PackedInt32Array()) -> Array:
 	if _is_too_far_from_surface(bounds):
 		return []
 
