@@ -56,8 +56,84 @@ func get_leaves_overlapping(area: AABB) -> Array[LodNode]:
 
 
 func _on_camera_tracker_moved(camera_position: Vector3) -> void:
-	if not _root.update(camera_position, k, max_depth):
-		return  # No split or merge: keep the cached leaves and stay quiet.
+	if _root == null:
+		return
+	var splits: Array[LodNode] = []
+	var changed := _root.update(camera_position, k, max_depth, _can_merge, splits)
+	if not changed:
+		return  # No split or merge: the balance invariant still holds; stay quiet.
+	_balance_leaves(splits)
 	_leaves.clear()
 	_root.collect_leaves(_leaves)
 	leaves_changed.emit(_leaves)
+
+
+## Face directions used for 2:1 balance checks.
+const FACE_DIRECTIONS: Array[Vector3i] = [
+	Vector3i(1, 0, 0), Vector3i(-1, 0, 0),
+	Vector3i(0, 1, 0), Vector3i(0, -1, 0),
+	Vector3i(0, 0, 1), Vector3i(0, 0, -1),
+]
+
+
+## Merging is allowed only when no face-neighbor leaf would end up
+## more than one level finer than the merged node. Without this veto the
+## distance merge and the balance split would recreate the same nodes every
+## update, destroying the cached leaf meshes each time.
+func _can_merge(node: LodNode) -> bool:
+	for direction in FACE_DIRECTIONS:
+		if _finest_leaf_depth_beyond_face(node.bounds, direction) > node.depth + 1:
+			return false
+	return true
+
+
+## Leaves touching the outside of one face, found with a thin probe box
+## just beyond it. Empty when the face is on the world boundary.
+func _leaves_beyond_face(bounds: AABB, direction: Vector3i) -> Array[LodNode]:
+	var epsilon := bounds.size.x * 0.001
+	var probe_position := bounds.position
+	var probe_size := bounds.size
+	for axis in 3:
+		var component: int = direction[axis]
+		if component > 0:
+			probe_position[axis] = bounds.position[axis] + bounds.size[axis]
+			probe_size[axis] = epsilon
+		elif component < 0:
+			probe_position[axis] = bounds.position[axis] - epsilon
+			probe_size[axis] = epsilon
+	var overlapping: Array[LodNode] = []
+	_root.collect_leaves_overlapping(AABB(probe_position, probe_size), overlapping)
+	return overlapping
+
+
+## Depth of the finest leaf touching the outside of one face.
+## -1 when the face is on the world boundary.
+func _finest_leaf_depth_beyond_face(bounds: AABB, direction: Vector3i) -> int:
+	var deepest := -1
+	for leaf in _leaves_beyond_face(bounds, direction):
+		deepest = maxi(deepest, leaf.depth)
+	return deepest
+
+
+## Restores 2:1 face balance incrementally. Only splits during the distance
+## update can create violations: a new leaf may be more than one level finer
+## than a coarse face neighbor, so that neighbor must split. Merges are already
+## constrained by _can_merge, and children of a split can never be too coarse
+## for their finer neighbors. Splitting a neighbor queues its children, so
+## cascades propagate only through the affected region, never the whole tree.
+func _balance_leaves(splits: Array[LodNode]) -> void:
+	var queue: Array[LodNode] = []
+	for node in splits:
+		queue.append_array(node.children)
+
+	while not queue.is_empty():
+		var leaf: LodNode = queue.pop_back()
+		if not leaf.children.is_empty():
+			continue  # Already split as a neighbor; its children are queued.
+		for direction in FACE_DIRECTIONS:
+			for neighbor in _leaves_beyond_face(leaf.bounds, direction):
+				if neighbor.children.is_empty() and neighbor.depth < leaf.depth - 1:
+					for index in 8:
+						neighbor.children.append(LodNode.new(
+							LodNode.child_bounds(neighbor.bounds, index), neighbor.depth + 1))
+					queue.append_array(neighbor.children)

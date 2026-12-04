@@ -591,3 +591,72 @@ Rendering with a textured material and a manual visual check remain pending.
 3. Triplanar mapping, as a separate stage if texturing requires it.
 4. Re-run the benchmark with the production SDF; measure rendered frame rate.
 5. Consider a native mesher only if real terrain demands more headroom.
+
+---
+
+# Update: 2026-12-04 — cross-LOD seams, sub-stage 1: 2:1 octree balance
+
+Research selected Transvoxel transition cells as the seam strategy (skirts
+hide cracks but fail in caves; separate stitch meshes add draw calls).
+Transvoxel requires face-adjacent leaves to differ by at most one depth
+level, which the distance-only octree did not guarantee.
+
+## Implementation
+
+- `LodNode.update` takes an optional `can_merge` veto Callable and appends
+  split nodes to an optional `splits` out-array. Distance logic and merge
+  hysteresis are unchanged.
+- `LodOctree._can_merge` vetoes any merge that would leave a face-neighbor
+  leaf more than one level finer than the merged node. Without the veto, the
+  distance merge and the balance split would recreate the same nodes every
+  update, destroying cached leaf meshes and remeshing forever at LOD
+  boundaries.
+- `LodOctree._balance_leaves(splits)` restores balance **incrementally**:
+  only splits can create violations (merges are guarded), so a work queue
+  seeded from newly split children splits too-coarse face neighbors and
+  cascades only through affected regions. No-change updates skip balancing
+  entirely.
+- Face neighbors (6 directions) only; edge/corner balancing is deferred
+  pending visual checks after transition cells exist.
+- The benchmark asserts the invariant at every camera position and after the
+  flight: for every leaf × 6 faces, finest face-neighbor depth ≤ leaf depth + 1.
+  Two runs passed all 8 assertions per run with zero script errors.
+
+## Performance findings
+
+The first implementation rescanned all leaves × 6 face probes after every
+camera update. Correct, but catastrophic: 200-step octree mean ~296 ms,
+flight main mean ~293 ms. The incremental rewrite fixed steady-state cost:
+
+| Metric | UV-stage baseline | Balance run 1 | Balance run 2 |
+| --- | ---: | ---: | ---: |
+| Octree 200-step mean | 8.12 ms | 9.92 ms | 9.51 ms |
+| Octree 200-step p95 | 18.05 ms | 19.89 ms | 17.94 ms |
+| Flight main-thread mean | 5.70–5.86 ms | 7.91 ms | 7.95 ms |
+| Flight main-thread p95 | 10.23–10.69 ms | 18.72 ms | 17.96 ms |
+| Backlog drain after flight | 1.37–1.41 s | 0.34 s | 0.28 s |
+
+The 200-step max (~363 ms in both runs) is the single cold jump at the test
+start. **Cold/large camera jumps now cost ~260–345 ms of octree time**,
+because a teleport splits thousands of leaves at once and each new leaf
+probes six faces. This is one-off per jump and settles within the existing
+multi-second meshing catch-up, but teleport cost remains a known item.
+Steady-state flight p95 rose by roughly 7 ms against the UV baseline; part of
+that is the larger balanced leaf set, part machine-load variation.
+
+## Geometry impact (new baseline)
+
+Balancing forces extra splits near LOD boundaries, so leaf and triangle
+counts increase — geometry comparisons with earlier stages end here.
+Example: origin view 2,346 → 2,535 leaves, 587,732 → 677,166 triangles,
+total payload 16.685 → 19.252 MiB. Other positions grew similarly (up to
+~50% more triangles at (1000, 50, 1000)). No surface-limit errors occurred;
+128 m render chunks absorbed the extra per-leaf surfaces.
+
+## Next isolated sub-stages
+
+2. Neighbor-depth snapshots in worker jobs (no geometry change yet).
+3. Transition cells on one face (+X), validated against reference data.
+4. All six faces plus edge/corner configurations; full benchmark and visual
+   check, including whether edge/corner balancing is needed.
+`level/world.tscn` remains excluded from commits.

@@ -157,6 +157,7 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 			(vertices * 32.0 + index_count * 4.0) / 1048576.0,
 		]
 	)
+	_assert_balanced()
 
 
 func _benchmark_cell_scaling() -> void:
@@ -235,6 +236,7 @@ func _benchmark_continuous_movement() -> void:
 		durations[int(durations.size() * 0.95)], durations[-1], max_jobs, max_pending,
 		max_stale, max_deferred, drain_ms, _octree._leaves.size(),
 	])
+	_assert_balanced()
 
 
 func _count_pending_current_leaves() -> int:
@@ -250,6 +252,18 @@ func _assert_no_deferred_work_left() -> void:
 	assert(_builder._unbuilt_by_chunk.is_empty(), "Chunk readiness counters did not drain.")
 	assert(_builder._pending_arrays.is_empty(), "Finished replacement surfaces were never activated.")
 	assert(_builder._stale_chunks_by_leaf.is_empty(), "Stale surfaces remained after settling.")
+
+
+## Every leaf's face neighbors may be at most one depth level finer.
+## Checking every leaf covers both directions: a much coarser neighbor would
+## fail its own check against this leaf.
+func _assert_balanced() -> void:
+	for leaf: LodNode in _octree._leaves:
+		for direction in LodOctree.FACE_DIRECTIONS:
+			var deepest := _octree._finest_leaf_depth_beyond_face(leaf.bounds, direction)
+			assert(deepest <= leaf.depth + 1,
+				"Leaf at depth %d borders a face neighbor at depth %d." % [leaf.depth, deepest])
+	print("BALANCE leaves=%d face_neighbors_within_one_level=ok" % _octree._leaves.size())
 
 
 func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, normal_epsilon: float = 0.5) -> void:

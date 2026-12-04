@@ -50,8 +50,12 @@ func collect_leaves_overlapping(area: AABB, out: Array[LodNode]) -> void:
 ## Splits or merges this cube and its children for a camera at [param point].
 ## A cube splits when the closest point of the cube is nearer to the camera than
 ## [param k] × its edge length.
+## [param can_merge] is called with a node before it merges; returning false
+## vetoes the merge. Used by LodOctree to preserve 2:1 face-neighbor balance.
+## Nodes that split are appended to [param splits], so the octree can balance
+## only the regions whose topology changed.
 ## Returns true if this cube or any descendant actually split or merged.
-func update(point: Vector3, k: float, max_depth: int) -> bool:
+func update(point: Vector3, k: float, max_depth: int, can_merge: Callable = Callable(), splits: Array[LodNode] = []) -> bool:
 	var edge := bounds.size.x
 	var closest := point.clamp(bounds.position, bounds.end)
 	var distance := point.distance_to(closest)
@@ -60,13 +64,18 @@ func update(point: Vector3, k: float, max_depth: int) -> bool:
 	if children.is_empty() and depth < max_depth and distance < k * edge:
 		for index in 8:
 			children.append(LodNode.new(child_bounds(bounds, index), depth + 1))
+		splits.append(self)
 		changed = true
-	elif not children.is_empty() and distance > k * edge * MERGE_FACTOR:
+	elif (
+		not children.is_empty()
+		and distance > k * edge * MERGE_FACTOR
+		and (can_merge.is_null() or can_merge.call(self))
+	):
 		children.clear()
 		changed = true
 
 	for child in children:
-		if child.update(point, k, max_depth):
+		if child.update(point, k, max_depth, can_merge, splits):
 			changed = true
 
 	return changed
