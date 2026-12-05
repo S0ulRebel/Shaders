@@ -24,6 +24,10 @@ var _task_id := -1
 ## [member leaves]. Immutable main-thread snapshot; workers never touch the octree.
 var _neighbor_depths_by_leaf: Array[PackedInt32Array] = []
 
+## 6-bit mask per leaf: bit i set means FACE_DIRECTIONS[i] borders a coarser
+## leaf, so this (finer) leaf owns the transition cells for that face.
+var _coarse_faces_by_leaf := PackedInt32Array()
+
 
 func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int, normal_method: int, world_size: float, neighbor_depths: Array[PackedInt32Array]) -> void:
 	leaves = batch_leaves.duplicate()
@@ -32,9 +36,16 @@ func _init(batch_leaves: Array[LodNode], cells: int, job_generation: int, normal
 	_world_size = world_size
 	_neighbor_depths_by_leaf = neighbor_depths
 	generation = job_generation
-	for leaf in leaves:
+	for i in leaves.size():
+		var leaf := leaves[i]
 		_bounds_by_leaf.append(leaf.bounds)
 		arrays_by_leaf.append([])
+		var mask := 0
+		var depths := _neighbor_depths_by_leaf[i]
+		for face in 6:
+			if depths[face] != -1 and depths[face] < leaf.depth:
+				mask |= 1 << face
+		_coarse_faces_by_leaf.append(mask)
 
 
 ## Starts the batch on a worker thread.
@@ -55,4 +66,4 @@ func finish() -> void:
 ## Runs on a worker thread: touches no nodes and creates no GPU resources.
 func _run() -> void:
 	for index in _bounds_by_leaf.size():
-		arrays_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells, _normal_method, _world_size, _neighbor_depths_by_leaf[index])
+		arrays_by_leaf[index] = LeafMesher.build(_bounds_by_leaf[index], _cells, _normal_method, _world_size, _coarse_faces_by_leaf[index])

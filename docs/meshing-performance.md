@@ -709,3 +709,164 @@ neighbor relationships during the octree update instead of probing per batch.
 3. Transition cells on one face (+X), validated against reference data.
 4. All six faces plus edge/corner configurations; full benchmark and visual
    check, including whether edge/corner balancing is needed.
+
+---
+
+# Update: 2026-12-04 (afternoon) — sub-stage 3: +X Transvoxel transition cells
+
+## Implementation
+
+- `terrain/transvoxel_tables.gd` contains Lengyel's 512 transition cases,
+  56 triangulation classes, triangle indices, and vertex edge codes. A one-off
+  parser converted the numeric tables from the reference C++; the mesher logic
+  was written against the reference algorithm, not mechanically translated.
+  Packed arrays are static variables because GDScript does not permit packed
+  array constructors in constant expressions.
+- `LeafMeshJob` converts each immutable neighbor-depth snapshot into a 6-bit
+  coarse-face mask. Bit 0 (+X) is passed to `LeafMesher.build`; world bounds
+  produce no mask bit, and balancing guarantees a coarse neighbor is exactly
+  one level coarser.
+- The finer leaf owns zero-width transition cells on its +X face. Every 2×2
+  transition cell reuses existing face samples: samples 0–8 are the fine 3×3
+  grid, and low-resolution samples 9/10/11/12 alias corners 0/2/6/8. No
+  additional SDF samples are needed for interpolation.
+- Transition and regular cells share the same endpoint-keyed vertex cache, so
+  crossing vertices are welded inside the fine leaf. Positions, SDF-gradient
+  or area-weighted normals, and normalized world-XZ UVs use the existing paths.
+  Regular marching-cubes cells are unchanged.
+- The reference table's base winding is opposite this Godot pipeline's
+  front-face convention. The class reverse flag therefore selects the
+  unswapped order here; the directed-edge assertion caught and verified the
+  correction.
+
+## Validation (scene check plus two full benchmark runs)
+
+- The scene completed a 600-frame headless smoke test without script errors.
+- Both final runs passed all existing SDF, geometry, normal, UV, deferred-swap,
+  balance, and neighbor-snapshot assertions with zero script errors.
+- A new bounded assertion meshed eight real fine/coarse +X boundaries and
+  their same-depth in-plane border neighbors. Across 757 unique shared-plane
+  edges per run, every edge was used exactly twice and traversed in opposite
+  directions (`bad_edges=0`). Positions were quantized to 0.1 mm across leaves.
+- Outer face-perimeter edges can belong to an adjacent fine leaf rather than
+  the coarse leaf; the assertion includes those neighbors instead of reporting
+  false cracks. Configurations with a third depth around the perimeter are
+  deliberately skipped until transition cells exist on all faces.
+- Cell-scaling calls retain the default zero mask and produced identical
+  geometry in both runs: 124/452/977/1,684 vertices and 164/738/1,708/3,042
+  triangles for 8/16/24/32 cells respectively.
+
+## Geometry and performance
+
+Geometry is deterministic across both runs. At the origin, sub-stage 2 had
+376,915 vertices and 677,166 triangles; +X transitions produce 377,863
+vertices and 679,963 triangles. This adds 948 vertices, 2,797 triangles, and
+0.061 MiB total indexed payload (19.252 → 19.313 MiB). Leaf counts are
+unchanged. The other camera positions likewise gain only seam geometry; for
+example, the last fixed position has 430,580 vertices and 777,972 triangles.
+
+| Metric | Sub-stage 2 | +X run 1 | +X run 2 |
+| --- | ---: | ---: | ---: |
+| Octree 200-step mean | 11.90–12.77 ms | 11.59 ms | 11.44 ms |
+| Flight main-thread mean | 11.60–11.62 ms | 11.58 ms | 11.87 ms |
+| Flight main-thread p95 | 29.39–30.82 ms | 30.46 ms | 30.78 ms |
+| Backlog drain after flight | 1.65–1.66 s | 1.75 s | 1.74 s |
+| Cell scaling, 16 cells, mean | not remeasured | 12.26 ms | 11.82 ms |
+| Cell scaling, 32 cells, mean | not remeasured | 71.86 ms | 68.12 ms |
+
+Main-thread flight cost remains in the sub-stage 2 range; transition generation
+runs on workers. Drain is about 0.09 s longer in these two runs, but machine
+load and multi-second settle timing remain variable. No new main-thread octree
+probe was added.
+
+## Known limits / next isolated sub-stage
+
+- Only +X seams are closed. The other five faces still need transition cells.
+- Seam validation around edges/corners involving a third depth, and the need
+  for edge/corner balancing, remain sub-stage 4 checks.
+- Zero-width seams use the original SDF gradient for smooth shading rather than
+  the geometric normal of each planar transition triangle. A shaded visual
+  check at a +X LOD boundary is still required.
+- Teleport settle time, neighbor-probe overhead, and render-chunk surface-limit
+  recovery remain separate known items. `level/world.tscn` stays uncommitted.
+
+---
+
+# Update: 2026-12-04 (evening) — sub-stage 4: Transvoxel on all six faces
+
+## Implementation
+
+- The finer leaf still owns each transition. `LeafMeshJob` derives all six
+  coarse-face bits from its immutable neighbor-depth snapshot, and
+  `LeafMesher.build` runs the existing transition-cell pass for every set bit.
+- `_transition_grid_point` maps the reference face-space coordinates onto
+  `FACE_DIRECTIONS` in this order: +X `(cells,y,x)`, -X `(0,x,y)`,
+  +Y `(x,cells,y)`, -Y `(y,0,x)`, +Z `(y,x,cells)`, -Z `(x,y,0)`.
+  These mappings preserve the reference winding convention; the existing Godot
+  front-face swap remains unchanged.
+- Regular marching-cubes traversal, interpolation, endpoint-keyed vertex
+  sharing, normals, UVs, and the generated Transvoxel tables are unchanged.
+  Octree balancing is also unchanged: this stage adds no edge/corner balancing.
+
+## Seam and winding validation
+
+The focused assertion now meshes up to eight real fine/coarse pairs per face.
+It includes same-depth direct border leaves and diagonal leaves across each
+in-plane edge, deduplicates sources, and builds every source with its full
+six-bit job mask. Every edge on the tested plane must occur exactly twice with
+opposite directed winding after quantizing positions to 0.1 mm.
+
+The first all-face run reported three single-use -X edges. Tracing showed that
+the focused test had omitted a diagonal leaf's legitimate transition patch on
+its perpendicular coarse face. Building that leaf with its real full mask
+resolved the edge ownership; no -X mesher correction was needed. The benchmark
+was corrected to reproduce real job ownership rather than weakening the
+assertion.
+
+Two final complete benchmark runs produced identical results:
+
+| Face | Non-empty pairs tested | Shared-plane edges | Bad edges |
+| --- | ---: | ---: | ---: |
+| +X | 8 | 757 | 0 |
+| -X | 8 | 725 | 0 |
+| +Y | 2 | 71 | 0 |
+| -Y | 8 | 509 | 0 |
+| +Z | 8 | 684 | 0 |
+| -Z | 8 | 751 | 0 |
+
+All existing SDF, indexed-array, normal, UV, deferred-swap, balance, and
+neighbor-snapshot assertions also passed with zero script errors. A separate
+600-frame headless scene check completed cleanly. Cell-scaling calls retain the
+default zero mask and still produce 124/452/977/1,684 vertices and
+164/738/1,708/3,042 triangles for 8/16/24/32 cells respectively.
+
+## Geometry and performance
+
+At the origin, both final runs produced 380,969 vertices, 689,214 triangles,
+and 19.514 MiB total payload. Versus sub-stage 2, this adds 4,054 vertices,
+12,048 triangles, and 0.262 MiB; leaf count remains 2,535. Versus the +X-only
+stage, the other five faces add 3,106 vertices, 9,251 triangles, and 0.201 MiB.
+Geometry counts were deterministic at every measured camera position.
+
+| Metric | Sub-stage 2 | +X runs | All-face run 1 | All-face run 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Octree 200-step mean | 11.90–12.77 ms | 11.44–11.59 ms | 11.41 ms | 12.44 ms |
+| Flight main-thread mean | 11.60–11.62 ms | 11.58–11.87 ms | 12.44 ms | 11.80 ms |
+| Flight main-thread p95 | 29.39–30.82 ms | 30.46–30.78 ms | 32.15 ms | 29.84 ms |
+| Backlog drain after flight | 1.65–1.66 s | 1.74–1.75 s | 1.75 s | 1.90 s |
+| Cell scaling, 16 cells, mean | not remeasured | 11.82–12.26 ms | 11.42 ms | 12.48 ms |
+| Cell scaling, 32 cells, mean | not remeasured | 68.12–71.86 ms | 67.83 ms | 72.18 ms |
+
+Flight mean and p95 remain near the previous two stages; transition generation
+stays on worker threads. Small timing differences are not isolated regressions
+or improvements given established machine-load variation.
+
+## Remaining visual check
+
+Headless edge closure does not prove that every rendered edge/corner looks
+correct. The focused test still skips direct perimeters involving a third
+depth, so it is not an exhaustive multi-depth corner proof. Inspect all six
+face orientations from multiple angles, especially LOD edges and corners,
+before deciding whether edge/corner balancing or another correction is needed.
+`level/world.tscn` remains excluded, and this stage remains uncommitted pending
+explicit approval.

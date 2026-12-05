@@ -45,6 +45,7 @@ func _run() -> void:
 		_camera.global_position = camera_position
 		await _measure_camera_position(camera_position)
 
+	_assert_transition_seams_closed()
 	_benchmark_cell_scaling()
 	_benchmark_octree_updates()
 	await _benchmark_continuous_movement()
@@ -158,6 +159,174 @@ func _measure_camera_position(camera_position: Vector3) -> void:
 		]
 	)
 	_assert_balanced()
+
+
+## Mesh real fine/coarse neighbor pairs on all six faces. Every triangle edge
+## on their shared plane must be used twice with opposite winding. Same-depth
+## in-plane border neighbors and diagonal edge neighbors own outer-perimeter
+## matches, so include each once with the full masks used by real mesh jobs.
+## Direct perimeters involving a third depth are checked separately during the
+## visual edge/corner assessment, not silently accepted by this assertion.
+func _assert_transition_seams_closed() -> void:
+	for face in 6:
+		var tested_pairs := 0
+		var total_edges := 0
+		var bad_edges := 0
+		var bad_examples: Array[String] = []
+		var direction: Vector3i = LodOctree.FACE_DIRECTIONS[face]
+
+		for fine: LodNode in _octree._leaves:
+			if tested_pairs == 8:
+				break
+			var depths := _octree.get_face_neighbor_depths(fine.bounds)
+			if depths[face] != fine.depth - 1:
+				continue
+
+			var coarse: LodNode = null
+			for neighbor: LodNode in _octree._leaves_beyond_face(fine.bounds, direction):
+				if neighbor.depth == fine.depth - 1:
+					coarse = neighbor
+					break
+			assert(coarse != null,
+				"Neighbor snapshot did not resolve to coarse face %d." % face)
+
+			var border_neighbors: Array[LodNode] = []
+			for border_face in 6:
+				if (border_face >> 1) == (face >> 1):
+					continue  # Opposite faces are not in-plane border neighbors.
+				var neighbors := _octree._leaves_beyond_face(
+					fine.bounds, LodOctree.FACE_DIRECTIONS[border_face])
+				if neighbors.size() != 1 or neighbors[0].depth != fine.depth:
+					break
+				border_neighbors.append(neighbors[0])
+			if border_neighbors.size() != 4:
+				continue
+
+			var sources: Array[LodNode] = [fine, coarse]
+			sources.append_array(border_neighbors)
+			for border_face in 6:
+				if (border_face >> 1) == (face >> 1):
+					continue
+				var diagonals := _leaves_beyond_edge(fine.bounds, direction,
+					LodOctree.FACE_DIRECTIONS[border_face])
+				for diagonal: LodNode in diagonals:
+					if not sources.has(diagonal):
+						sources.append(diagonal)
+
+			var cells := _builder.cells_per_edge
+			var edge_uses: Dictionary[Vector4i, Vector2i] = {}
+			for source: LodNode in sources:
+				var source_depths := _octree.get_face_neighbor_depths(source.bounds)
+				var source_mask := 0
+				for source_face in 6:
+					if source_depths[source_face] == source.depth - 1:
+						source_mask |= 1 << source_face
+				var arrays := LeafMesher.build(source.bounds, cells,
+					LeafMesher.NormalCalculationMethod.GRADIENT,
+					_octree.world.size, source_mask)
+				_validate_indexed_arrays(
+					arrays, false, source.bounds.size.x / cells * 0.5)
+				_append_transition_plane_edges(
+					arrays, fine.bounds, face, edge_uses)
+
+			if edge_uses.is_empty():
+				continue  # The isosurface does not cross this shared face.
+
+			tested_pairs += 1
+			total_edges += edge_uses.size()
+			for key: Vector4i in edge_uses:
+				var usage := edge_uses[key]  # x = count, y = directed winding sum.
+				if usage.x != 2 or usage.y != 0:
+					bad_edges += 1
+					if bad_examples.size() < 6:
+						bad_examples.append(
+							"%s count=%d winding=%d" % [str(key), usage.x, usage.y])
+
+		print(
+			"TRANSITION_SEAMS direction=%s pairs=%d edges=%d bad_edges=%d examples=%s" % [
+				str(direction), tested_pairs, total_edges, bad_edges, str(bad_examples),
+			]
+		)
+		assert(tested_pairs > 0,
+			"No non-empty transition seams were tested for face %d." % face)
+		assert(bad_edges == 0,
+			"Face %d has open, duplicated, or inconsistently wound edges." % face)
+
+
+## Leaves touching the outside of an edge shared by two perpendicular faces.
+func _leaves_beyond_edge(
+	bounds: AABB, face_direction: Vector3i, border_direction: Vector3i
+) -> Array[LodNode]:
+	var epsilon := bounds.size.x * 0.001
+	var probe_position := bounds.position
+	var probe_size := bounds.size
+	var edge_direction := face_direction + border_direction
+	for axis in 3:
+		var component: int = edge_direction[axis]
+		if component > 0:
+			probe_position[axis] = bounds.position[axis] + bounds.size[axis]
+			probe_size[axis] = epsilon
+		elif component < 0:
+			probe_position[axis] = bounds.position[axis] - epsilon
+			probe_size[axis] = epsilon
+	return _octree.get_leaves_overlapping(AABB(probe_position, probe_size))
+
+
+func _append_transition_plane_edges(
+	arrays: Array, face_bounds: AABB, face: int,
+	edge_uses: Dictionary[Vector4i, Vector2i]
+) -> void:
+	if arrays.is_empty():
+		return
+
+	var vertices := arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
+	var indices := arrays[Mesh.ARRAY_INDEX] as PackedInt32Array
+	var axis := face >> 1
+	var u := (axis + 1) % 3
+	var v := (axis + 2) % 3
+	var direction: Vector3i = LodOctree.FACE_DIRECTIONS[face]
+	var plane: float = (
+		face_bounds.end[axis] if direction[axis] > 0
+		else face_bounds.position[axis]
+	)
+	var min_u: float = face_bounds.position[u]
+	var min_v: float = face_bounds.position[v]
+	var max_u: float = face_bounds.end[u]
+	var max_v: float = face_bounds.end[v]
+
+	for i in range(0, indices.size(), 3):
+		for edge in 3:
+			var a := vertices[indices[i + edge]]
+			var b := vertices[indices[i + (edge + 1) % 3]]
+			if absf(a[axis] - plane) > 0.001 or absf(b[axis] - plane) > 0.001:
+				continue
+
+			# A coarse face can cover four fine leaves. Only count the rectangle
+			# shared with this fine leaf, not edges belonging to fine neighbors.
+			if (
+				a[u] < min_u - 0.001 or b[u] < min_u - 0.001
+				or a[u] > max_u + 0.001 or b[u] > max_u + 0.001
+				or a[v] < min_v - 0.001 or b[v] < min_v - 0.001
+				or a[v] > max_v + 0.001 or b[v] > max_v + 0.001
+			):
+				continue
+
+			# Quantize across leaves to tolerate floating-point differences:
+			# one unit is 0.1 mm. Cyclic face axes preserve directed winding.
+			var qa := Vector2i(
+				roundi(a[u] * 10000.0), roundi(a[v] * 10000.0))
+			var qb := Vector2i(
+				roundi(b[u] * 10000.0), roundi(b[v] * 10000.0))
+			var winding := 1
+			if qb.x < qa.x or (qb.x == qa.x and qb.y < qa.y):
+				var swap := qa
+				qa = qb
+				qb = swap
+				winding = -1
+
+			var key := Vector4i(qa.x, qa.y, qb.x, qb.y)
+			var usage: Vector2i = edge_uses.get(key, Vector2i.ZERO)
+			edge_uses[key] = usage + Vector2i(1, winding)
 
 
 func _benchmark_cell_scaling() -> void:
