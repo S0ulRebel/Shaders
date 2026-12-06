@@ -946,3 +946,97 @@ flight work remains around 11 ms, so further profiling is still required.
 The visual edge/corner check, teleport catch-up, rendered performance, and
 render-chunk capacity recovery remain separate items. This stage is
 uncommitted pending explicit approval.
+
+## Parameterized world scale, stage 1 — 2026-12-06
+
+`WorldSettings` now owns the total `world_size`, cubic `root_tile_size`,
+`max_depth`, even `cells_per_edge`, and power-of-two
+`leaves_per_chunk_edge`. Derived values provide the world origin, root-tile
+counts, smallest-leaf size, SDF sample spacing, and render-chunk size.
+Validation rejects non-positive or partial root tiles, invalid cell counts,
+and chunks that cannot align with the octree.
+
+The defaults preserve the existing configuration:
+
+- World and root tile: 4,096 × 4,096 × 4,096 m, one root tile.
+- Maximum depth 8; smallest leaf 16 m.
+- Sixteen cells per leaf edge; sample spacing 1 m.
+- Eight smallest leaves per render-chunk edge; chunk size 128 m.
+
+This is deliberately still a single-root implementation. A valid multi-root
+configuration is rejected explicitly rather than silently padding or building
+an unbalanced forest. Terrain heights and noise frequencies are unchanged;
+only benchmark coverage is parameterized. Mesh-layout changes rebuild cached
+leaf geometry, while heightmap baking listens only for extent changes.
+
+The benchmark retains the six original camera positions and adds four corners
+derived from the configured world bounds. Random SDF X/Z coverage, gradient
+epsilon, rejection-cube dimensions, sample-leaf depth, direct mesher calls,
+and UV expectations now use the shared settings. The continuous flight path
+is unchanged. Transition seams are checked after the original sixth position:
+an arbitrary corner view need not contain eligible non-empty pairs on every
+face, so it is not a valid universal seam-test viewpoint.
+
+### Validation
+
+Two complete default-configuration runs passed. Their geometry matched each
+other at all 11 measured positions and in all four cell-scaling cases. The six
+original positions also match the preceding grid-cache run exactly. The origin
+still has 2,535 leaves, 380,969 vertices, 689,214 triangles, and 19.514 MiB
+total payload. All SDF, exact cached/probed neighbor, balance, winding,
+normal, UV, indexed-array, deferred-swap, and transition assertions passed.
+Each run checked 42 non-empty transition pairs and 3,497 shared-plane edges,
+with zero bad edges on all six faces. A separate 600-frame scene check was
+clean.
+
+| Continuous-flight metric | Scale run 1 | Scale run 2 |
+| --- | ---: | ---: |
+| Main-thread mean | 13.932 ms | 14.194 ms |
+| Main-thread p95 | 30.594 ms | 31.497 ms |
+| Worst frame | 41.125 ms | 39.159 ms |
+| Backlog drain | 1.967 s | 1.946 s |
+
+The flight path is unchanged, but the added corner tour changes the topology
+history before the microbenchmarks and flight setup. Cell scaling can select
+a different maximum-depth leaf, and the 200-step update check starts from a
+different tree. These figures are observations, not controlled evidence of a
+performance regression or improvement.
+
+An alternate 8,192 m cubic single-root configuration also passed at the origin
+and four derived corners. It produced the expected 32 m leaves, 2 m sample
+spacing, and 256 m render chunks. Its world-derived SDF checks sampled the
+expanded X/Z range, rejected 440 cubes with zero missed sign changes, and all
+geometry, normal, UV, balance, and exact-neighbor assertions passed.
+
+Finally, an 8,192 × 4,096 × 8,192 m world with 4,096 m root tiles produced
+root counts `(2, 1, 2)` and was rejected with the intended single-root-stage
+message; no octree root was created. Multi-root forest construction, global
+cross-root balancing, cross-root neighbor snapshots and Transvoxel ownership,
+and working-set/view-distance management remain separate stages.
+
+### Session handoff: exact implementation boundary
+
+The only supported world shape is currently **one cube**. Every
+`world_size` axis must equal `root_tile_size`, so the derived root count is
+`(1, 1, 1)`. Choosing a larger cube enlarges that one root; it does not create
+additional roots. Do not describe this stage as supporting arbitrary or
+rectangular world dimensions.
+
+For example, `world_size = (40960, 4096, 40960)` with
+`root_tile_size = 4096` requires 100 roots and is rejected. Whole-tile
+rectangular configurations pass the resource's arithmetic validation but hit
+the octree's single-root assertion. Dimensions that are not whole multiples
+of the root size are rejected earlier. There is no automatic padding,
+rectangular-octree fallback, or procedural terrain generation after rejection.
+
+The current rejection uses Godot `assert` calls. In editor and debug runs the
+failed assertion reports an error and stops root initialization. Assertions
+are not reliable release-build validation; explicit runtime/editor error
+handling must supplement them if invalid configurations need graceful
+release-build handling.
+
+The next functional world-scaling stage is the actual forest implementation:
+construct the root-tile grid, balance across root boundaries, resolve
+cross-root neighbor snapshots and Transvoxel ownership, and add root-crossing
+benchmark coverage. Working-set/view-distance management and streaming remain
+subsequent work. Stage 1 is settings and benchmark preparation only.

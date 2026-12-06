@@ -34,18 +34,48 @@ func _run() -> void:
 	_builder.set_process(false)
 	(world.get_node("CameraTracker") as CameraTracker).set_process(false)
 
-	print("BENCHMARK world_size=%.0f max_depth=%d k=%.2f cells=%d batch=%d max_jobs=%d" % [
-		_octree.world.size, _octree.max_depth, _octree.k, _builder.cells_per_edge,
-		TerrainMeshBuilder.LEAVES_PER_JOB, TerrainMeshBuilder.MAX_ACTIVE_JOBS,
+	var settings := _octree.world
+	print((
+		"BENCHMARK world_size=%s origin=%s root_tile_size=%.3f "
+		+ "tile_counts=%s leaf_size=%.3f sample_spacing=%.4f "
+		+ "chunk_size=%.3f max_depth=%d k=%.2f cells=%d "
+		+ "leaves_per_chunk=%d batch=%d max_jobs=%d"
+	) % [
+		str(settings.world_size),
+		str(settings.world_origin),
+		settings.root_tile_size,
+		str(settings.tile_counts),
+		settings.leaf_size,
+		settings.sample_spacing,
+		settings.chunk_size,
+		_octree.max_depth,
+		_octree.k,
+		_builder.cells_per_edge,
+		settings.leaves_per_chunk_edge,
+		TerrainMeshBuilder.LEAVES_PER_JOB,
+		TerrainMeshBuilder.MAX_ACTIVE_JOBS,
 	])
 
 	_validate_sdf_rejection()
 
+	# Keep the original six positions as the compatibility baseline.
+	# The seam assertion requires the eligible fine/coarse pairs present at
+	# the final baseline position; arbitrary corner views may not contain all six.
 	for camera_position in CAMERA_POSITIONS:
 		_camera.global_position = camera_position
 		await _measure_camera_position(camera_position)
 
 	_assert_transition_seams_closed()
+
+	# Add four positions derived from the configured world extents.
+	var world_bounds := AABB(settings.world_origin, settings.world_size)
+	var inset := settings.root_tile_size * 0.25
+	for x in [world_bounds.position.x + inset, world_bounds.end.x - inset]:
+		for z in [world_bounds.position.z + inset, world_bounds.end.z - inset]:
+			var camera_position := Vector3(x, 30.0, z)
+			_camera.global_position = camera_position
+			await _measure_camera_position(camera_position)
+
 	_benchmark_cell_scaling()
 	_benchmark_octree_updates()
 	await _benchmark_continuous_movement()
@@ -56,17 +86,26 @@ func _validate_sdf_rejection() -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = 42
 
+	var settings := _octree.world
+	var world_bounds := AABB(settings.world_origin, settings.world_size)
+	var step := settings.sample_spacing * 0.5
+
 	# A. The scaled field's gradient must never exceed 1, or the distance
 	# guarantee (and therefore empty-leaf rejection) is void.
 	var max_gradient := 0.0
 	for i in 5000:
-		var p := Vector3(rng.randf_range(-2048, 2048), rng.randf_range(-100, 200),
-			rng.randf_range(-2048, 2048))
-		var step := 0.5
+		var p := Vector3(
+			rng.randf_range(world_bounds.position.x, world_bounds.end.x),
+			rng.randf_range(-100.0, 200.0),  # Explicit vertical test range.
+			rng.randf_range(world_bounds.position.z, world_bounds.end.z)
+		)
 		var gradient := Vector3(
-			TerrainSdf.sample(p + Vector3(step, 0, 0)) - TerrainSdf.sample(p - Vector3(step, 0, 0)),
-			TerrainSdf.sample(p + Vector3(0, step, 0)) - TerrainSdf.sample(p - Vector3(0, step, 0)),
-			TerrainSdf.sample(p + Vector3(0, 0, step)) - TerrainSdf.sample(p - Vector3(0, 0, step))
+			TerrainSdf.sample(p + Vector3(step, 0, 0))
+				- TerrainSdf.sample(p - Vector3(step, 0, 0)),
+			TerrainSdf.sample(p + Vector3(0, step, 0))
+				- TerrainSdf.sample(p - Vector3(0, step, 0)),
+			TerrainSdf.sample(p + Vector3(0, 0, step))
+				- TerrainSdf.sample(p - Vector3(0, 0, step))
 		) / (2.0 * step)
 		max_gradient = maxf(max_gradient, gradient.length())
 	print("SDF_GRADIENT max=%.3f must_be<=1.0" % max_gradient)
@@ -75,10 +114,19 @@ func _validate_sdf_rejection() -> void:
 	# B. Brute-force check: no rejected cube may contain a sign change.
 	var rejected := 0
 	var missed := 0
+	var leaf_size := settings.leaf_size
+	var rejection_sample_spacing := leaf_size / 8.0
+
 	for i in 2000:
-		var center := Vector3(rng.randf_range(-2048, 2048), rng.randf_range(-100, 200),
-			rng.randf_range(-2048, 2048))
-		var bounds := AABB(center - Vector3.ONE * 8.0, Vector3.ONE * 16.0)
+		var center := Vector3(
+			rng.randf_range(world_bounds.position.x, world_bounds.end.x),
+			rng.randf_range(-100.0, 200.0),  # Explicit vertical test range.
+			rng.randf_range(world_bounds.position.z, world_bounds.end.z)
+		)
+		var bounds := AABB(
+			center - Vector3.ONE * leaf_size * 0.5,
+			Vector3.ONE * leaf_size
+		)
 		if not LeafMesher._is_too_far_from_surface(bounds):
 			continue
 		rejected += 1
@@ -87,11 +135,15 @@ func _validate_sdf_rejection() -> void:
 		for x in 9:
 			for y in 9:
 				for z in 9:
-					var v := TerrainSdf.sample(bounds.position + Vector3(x, y, z) * 2.0)
+					var v := TerrainSdf.sample(
+						bounds.position
+						+ Vector3(x, y, z) * rejection_sample_spacing
+					)
 					lowest = minf(lowest, v)
 					highest = maxf(highest, v)
 		if lowest < 0.0 and highest > 0.0:
 			missed += 1
+
 	print("SDF_REJECTION rejected=%d wrongly_rejected=%d" % [rejected, missed])
 	assert(missed == 0, "Rejection skipped cubes containing surface.")
 
@@ -221,9 +273,13 @@ func _assert_transition_seams_closed() -> void:
 				for source_face in 6:
 					if source_depths[source_face] == source.depth - 1:
 						source_mask |= 1 << source_face
-				var arrays := LeafMesher.build(source.bounds, cells,
+				var arrays := LeafMesher.build(
+					source.bounds,
+					cells,
 					LeafMesher.NormalCalculationMethod.GRADIENT,
-					_octree.world.size, source_mask)
+					_octree.world.world_size.x,
+					source_mask
+				)
 				_validate_indexed_arrays(
 					arrays, false, source.bounds.size.x / cells * 0.5)
 				_append_transition_plane_edges(
@@ -330,13 +386,16 @@ func _append_transition_plane_edges(
 
 
 func _benchmark_cell_scaling() -> void:
-	# Use a currently rendered depth-8 leaf so the test measures real geometry.
+	# Use a currently rendered maximum-depth leaf for real geometry.
 	var sample_leaf: LodNode = null
 	for leaf: LodNode in _builder._chunk_by_leaf:
-		if leaf.depth == 8:
+		if leaf.depth == _octree.max_depth:
 			sample_leaf = leaf
 			break
-	assert(sample_leaf != null, "No rendered depth-8 leaf is available for cell scaling.")
+	assert(
+		sample_leaf != null,
+		"No rendered maximum-depth leaf is available for cell scaling."
+	)
 
 	for cells in [8, 16, 24, 32]:
 		var durations: Array[float] = []
@@ -344,10 +403,16 @@ func _benchmark_cell_scaling() -> void:
 		var index_count := 0
 		for repetition in 3:
 			var start := Time.get_ticks_usec()
-			var arrays := LeafMesher.build(sample_leaf.bounds, cells)
+			var arrays := LeafMesher.build(
+				sample_leaf.bounds,
+				cells,
+				LeafMesher.NormalCalculationMethod.GRADIENT,
+				_octree.world.world_size.x
+			)
 			durations.append(float(Time.get_ticks_usec() - start) / 1000.0)
-			_validate_indexed_arrays(arrays, false,
-				sample_leaf.bounds.size.x / cells * 0.5)
+			_validate_indexed_arrays(
+				arrays, false, sample_leaf.bounds.size.x / cells * 0.5
+			)
 			vertices = 0 if arrays.is_empty() else (
 				arrays[Mesh.ARRAY_VERTEX] as PackedVector3Array
 			).size()
@@ -507,14 +572,16 @@ func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, norm
 	for i in normals.size():
 		assert(absf(normals[i].length() - 1.0) < 1e-3, "Normal is not unit length.")
 
-	# UVs must equal normalized world-space XZ recomputed from each vertex
-	# position: the whole world spans [0, 1]^2, centred on the origin.
+	# UVs must equal normalized world-space XZ recomputed independently
+	# from the configured world origin and X/Z extents.
 	var uvs := arrays[Mesh.ARRAY_TEX_UV] as PackedVector2Array
 	assert(uvs.size() == vertices.size(), "UVs and vertices differ in length.")
-	var world_size := _octree.world.size
-	var half_world := world_size * 0.5
+	var settings := _octree.world
 	for i in uvs.size():
-		var expected := Vector2(vertices[i].x + half_world, vertices[i].z + half_world) / world_size
+		var expected := Vector2(
+			(vertices[i].x - settings.world_origin.x) / settings.world_size.x,
+			(vertices[i].z - settings.world_origin.z) / settings.world_size.z
+		)
 		assert(uvs[i].distance_to(expected) < 1e-4,
 			"UV does not match normalized world-space XZ.")
 		assert(uvs[i].x >= 0.0 and uvs[i].x <= 1.0 and uvs[i].y >= 0.0 and uvs[i].y <= 1.0,

@@ -3,7 +3,7 @@ class_name HeightmapBuilder
 extends Node
 ## Bakes the terrain heights into a texture file and gives it to [member plane].
 ## Runs only in the editor: it rebuilds when [member plane] or [member world] is
-## assigned, or when the world size changes. The game just loads the saved texture.
+## assigned, or when the world extents change. The game just loads the saved texture.
 
 ## Pixels on each side of the heightmap texture.
 const RESOLUTION := 256
@@ -22,14 +22,14 @@ const WORLD_SIZE_PARAM := &"world_size"
 		update_configuration_warnings()
 		_rebuild_if_editing()
 
-## World settings. The plane and the heightmap cover [member WorldSettings.size] metres.
+## World settings. The plane and heightmap cover the world's XZ extents.
 @export var world: WorldSettings:
 	set(value):
-		if world != null and world.changed.is_connected(_rebuild_if_editing):
-			world.changed.disconnect(_rebuild_if_editing)
+		if world != null and world.extents_changed.is_connected(_rebuild_if_editing):
+			world.extents_changed.disconnect(_rebuild_if_editing)
 		world = value
-		if world != null and not world.changed.is_connected(_rebuild_if_editing):
-			world.changed.connect(_rebuild_if_editing)
+		if world != null and not world.extents_changed.is_connected(_rebuild_if_editing):
+			world.extents_changed.connect(_rebuild_if_editing)
 		update_configuration_warnings()
 		_rebuild_if_editing()
 
@@ -64,12 +64,13 @@ func rebuild() -> void:
 	var start_ms := Time.get_ticks_msec()
 
 	var mesh := plane.mesh as PlaneMesh
-	mesh.size = Vector2(world.size, world.size)
+	mesh.size = Vector2(world.world_size.x, world.world_size.z)
 
 	var material := plane.material_override as ShaderMaterial
 	var texture := _save_texture(_bake_heights(), material)
 	material.set_shader_parameter(HEIGHT_TEXTURE_PARAM, texture)
-	material.set_shader_parameter(WORLD_SIZE_PARAM, world.size)
+	# The heightmap shader remains scalar during this cubic single-root stage.
+	material.set_shader_parameter(WORLD_SIZE_PARAM, world.world_size.x)
 
 	print("Heightmap built in %d ms" % (Time.get_ticks_msec() - start_ms))
 
@@ -91,8 +92,14 @@ func _bake_heights() -> PackedFloat32Array:
 
 ## Centre of a pixel in world metres. The returned y is world Z.
 func _pixel_to_world(pixel_x: int, pixel_y: int) -> Vector2:
-	var x := ((pixel_x + 0.5) / RESOLUTION - 0.5) * world.size
-	var z := ((pixel_y + 0.5) / RESOLUTION - 0.5) * world.size
+	var x := (
+		world.world_origin.x
+		+ (pixel_x + 0.5) / float(RESOLUTION) * world.world_size.x
+	)
+	var z := (
+		world.world_origin.z
+		+ (pixel_y + 0.5) / float(RESOLUTION) * world.world_size.z
+	)
 	return Vector2(x, z)
 
 

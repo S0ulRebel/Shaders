@@ -7,7 +7,7 @@ extends Node
 
 signal leaves_changed(leaves: Array[LodNode])
 
-## World settings. The root cube is [member WorldSettings.size] metres on each edge.
+## World settings. Each root cube uses WorldSettings.root_tile_size.
 @export var world: WorldSettings:
 	set(value):
 		world = value
@@ -19,8 +19,10 @@ signal leaves_changed(leaves: Array[LodNode])
 		camera_tracker = value
 		update_configuration_warnings()
 
-## Deepest level a cube can split to. 4096 / 2^8 = 16 m smallest cube.
-@export var max_depth := 8
+## Compatibility accessor. Configure the depth on WorldSettings.
+var max_depth: int:
+	get:
+		return world.max_depth if world != null else 8
 
 ## A cube splits when the camera is closer than k × its edge length.
 @export var k := 1.5
@@ -37,8 +39,16 @@ func _ready() -> void:
 	if world == null or camera_tracker == null:
 		return  # The scene tree shows a warning icon on this node; see below.
 
-	var half := world.size * 0.5
-	_root = LodNode.new(AABB(-Vector3.ONE * half, Vector3.ONE * world.size))
+	world.validate()
+	assert(
+		world.tile_counts == Vector3i.ONE,
+		"Single-root compatibility stage: exactly one root tile is required. "
+		+ "Multi-root forests are a separate implementation stage."
+	)
+	_root = LodNode.new(AABB(
+		world.world_origin,
+		Vector3.ONE * world.root_tile_size
+	))
 	_leaves.append(_root)
 	_rebuild_leaf_lookup()
 	camera_tracker.moved.connect(_on_camera_tracker_moved)

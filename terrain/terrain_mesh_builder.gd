@@ -13,7 +13,6 @@ signal mesh_chunk_removed(chunk_key: Vector3i)
 
 const LEAVES_PER_JOB := 32
 const MAX_ACTIVE_JOBS := 4
-const RENDER_CHUNK_DEPTH := 5  # 128 m chunks: keeps leaf surfaces below Godot's 256-per-mesh limit.
 
 ## The octree whose leaves get meshes.
 @export var octree: LodOctree:
@@ -21,11 +20,12 @@ const RENDER_CHUNK_DEPTH := 5  # 128 m chunks: keeps leaf surfaces below Godot's
 		octree = value
 		update_configuration_warnings()
 
-## Cells along each edge of every leaf. More cells = finer triangles, slower to build.
-@export_range(2, 64) var cells_per_edge := 16:
-	set(value):
-		cells_per_edge = value
-		_rebuild_all()
+## Compatibility accessor. Configure leaf resolution on WorldSettings.
+var cells_per_edge: int:
+	get:
+		if octree != null and octree.world != null:
+			return octree.world.cells_per_edge
+		return 16
 
 ## Normals method for newly generated leaves. Changing this does not rebuild
 ## already-cached meshes; it takes effect as leaves are (re)meshed.
@@ -67,6 +67,8 @@ func _ready() -> void:
 	if octree == null:
 		return  # The scene tree shows a warning icon on this node; see below.
 	octree.leaves_changed.connect(_on_octree_leaves_changed)
+	if octree.world != null:
+		octree.world.mesh_layout_changed.connect(_rebuild_all)
 
 
 ## Completes bounded batches, commits ready swaps, and uploads changed surfaces.
@@ -290,7 +292,14 @@ func _pump_jobs() -> void:
 		var neighbor_depths: Array[PackedInt32Array] = []
 		for leaf in batch:
 			neighbor_depths.append(octree.get_face_neighbor_depths(leaf))
-		var job := LeafMeshJob.new(batch, cells_per_edge, _generation, normal_calculation_method, octree.world.size, neighbor_depths)
+		var job := LeafMeshJob.new(
+			batch,
+			cells_per_edge,
+			_generation,
+			normal_calculation_method,
+			octree.world.world_size.x,
+			neighbor_depths
+		)
 		for leaf in batch:
 			_inflight_generation[leaf] = _generation
 		job.start()
@@ -326,16 +335,36 @@ func _remove_leaf_arrays(leaf: LodNode) -> void:
 	_dirty_leaves[leaf] = []
 
 
+## Number of render chunks along each world axis.
+func _chunk_counts() -> Vector3i:
+	var settings := octree.world
+	return Vector3i(
+		roundi(settings.world_size.x / settings.chunk_size),
+		roundi(settings.world_size.y / settings.chunk_size),
+		roundi(settings.world_size.z / settings.chunk_size)
+	)
+
+
 ## Uses the centre of each leaf to assign it to one stable world-space render chunk.
 func _chunk_key_for(bounds: AABB) -> Vector3i:
-	var chunk_count := 1 << RENDER_CHUNK_DEPTH
-	var chunk_size := octree.world.size / float(chunk_count)
-	var half_world := octree.world.size * 0.5
+	var settings := octree.world
+	var chunk_count := _chunk_counts()
 	var center := bounds.get_center()
+	var origin := settings.world_origin
+	var chunk_size := settings.chunk_size
 	return Vector3i(
-		clampi(floori((center.x + half_world) / chunk_size), 0, chunk_count - 1),
-		clampi(floori((center.y + half_world) / chunk_size), 0, chunk_count - 1),
-		clampi(floori((center.z + half_world) / chunk_size), 0, chunk_count - 1),
+		clampi(
+			floori((center.x - origin.x) / chunk_size),
+			0, chunk_count.x - 1
+		),
+		clampi(
+			floori((center.y - origin.y) / chunk_size),
+			0, chunk_count.y - 1
+		),
+		clampi(
+			floori((center.z - origin.z) / chunk_size),
+			0, chunk_count.z - 1
+		)
 	)
 
 
@@ -344,23 +373,25 @@ func _chunk_key_for(bounds: AABB) -> Vector3i:
 ## from adding the adjacent chunk.
 func _chunk_keys_for(bounds: AABB) -> Array[Vector3i]:
 	var keys: Array[Vector3i] = []
-	var chunk_count := 1 << RENDER_CHUNK_DEPTH
-	var chunk_size := octree.world.size / float(chunk_count)
+	var settings := octree.world
+	var chunk_count := _chunk_counts()
+	var chunk_size := settings.chunk_size
+
 	if bounds.size.x <= chunk_size:
-		# Octree leaves at or below chunk depth never cross a chunk boundary.
+		# Cubic octree leaves at or below chunk size never cross a boundary.
 		keys.append(_chunk_key_for(bounds))
 		return keys
 
-	var half_world := octree.world.size * 0.5
-	var minimum := bounds.position + Vector3.ONE * half_world
-	var maximum := bounds.end + Vector3.ONE * half_world
+	var origin := settings.world_origin
+	var minimum := (bounds.position - origin) / chunk_size
+	var maximum := (bounds.end - origin) / chunk_size
 
-	var min_x := clampi(floori(minimum.x / chunk_size), 0, chunk_count - 1)
-	var min_y := clampi(floori(minimum.y / chunk_size), 0, chunk_count - 1)
-	var min_z := clampi(floori(minimum.z / chunk_size), 0, chunk_count - 1)
-	var max_x := clampi(ceili(maximum.x / chunk_size) - 1, 0, chunk_count - 1)
-	var max_y := clampi(ceili(maximum.y / chunk_size) - 1, 0, chunk_count - 1)
-	var max_z := clampi(ceili(maximum.z / chunk_size) - 1, 0, chunk_count - 1)
+	var min_x := clampi(floori(minimum.x), 0, chunk_count.x - 1)
+	var min_y := clampi(floori(minimum.y), 0, chunk_count.y - 1)
+	var min_z := clampi(floori(minimum.z), 0, chunk_count.z - 1)
+	var max_x := clampi(ceili(maximum.x) - 1, 0, chunk_count.x - 1)
+	var max_y := clampi(ceili(maximum.y) - 1, 0, chunk_count.y - 1)
+	var max_z := clampi(ceili(maximum.z) - 1, 0, chunk_count.z - 1)
 
 	for x in range(min_x, max_x + 1):
 		for y in range(min_y, max_y + 1):
@@ -414,7 +445,10 @@ func _flush_dirty_leaves() -> void:
 				leaves.remove_at(old_index)
 
 			if mesh.get_surface_count() >= 256:  # MAX_MESH_SURFACES is not exposed to GDScript.
-				push_error("Chunk %s hit the 256-surface limit; raise RENDER_CHUNK_DEPTH." % chunk_key)
+				push_error((
+					"Chunk %s hit the 256-surface limit; "
+					+ "reduce WorldSettings.leaves_per_chunk_edge."
+				) % chunk_key)
 				continue  # Skip the append too, so leaves and surfaces stay in sync.
 			mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 			leaves.append(leaf)
