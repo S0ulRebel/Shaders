@@ -41,3 +41,11 @@ terrain_material = SubResource("StandardMaterial3D_hgl4k")
 [node name="TerrainMeshBuilder" type="Node" parent="." unique_id=536928098 node_paths=PackedStringArray("octree")]
 script = ExtResource("7_riu67")
 octree = NodePath("../LodOctree")
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=1367276331]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 637.5818, 0)
+light_color = Color(0.9198124, 0.92278075, 0.5786434, 1)
+light_energy = 0.5
+
+[node name="OmniLight3D" type="OmniLight3D" parent="." unique_id=1654995740]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 392.67303, 0)
