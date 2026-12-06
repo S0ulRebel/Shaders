@@ -28,6 +28,10 @@ signal leaves_changed(leaves: Array[LodNode])
 var _root: LodNode
 var _leaves: Array[LodNode] = []
 
+## Current leaves indexed by integer grid XYZ and depth in Vector4i.w.
+## Rebuilt only after actual topology changes, before leaves_changed is emitted.
+var _leaf_by_grid_key: Dictionary[Vector4i, LodNode] = {}
+
 
 func _ready() -> void:
 	if world == null or camera_tracker == null:
@@ -35,6 +39,8 @@ func _ready() -> void:
 
 	var half := world.size * 0.5
 	_root = LodNode.new(AABB(-Vector3.ONE * half, Vector3.ONE * world.size))
+	_leaves.append(_root)
+	_rebuild_leaf_lookup()
 	camera_tracker.moved.connect(_on_camera_tracker_moved)
 
 
@@ -65,6 +71,7 @@ func _on_camera_tracker_moved(camera_position: Vector3) -> void:
 	_balance_leaves(splits)
 	_leaves.clear()
 	_root.collect_leaves(_leaves)
+	_rebuild_leaf_lookup()
 	leaves_changed.emit(_leaves)
 
 
@@ -115,15 +122,96 @@ func _finest_leaf_depth_beyond_face(bounds: AABB, direction: Vector3i) -> int:
 	return deepest
 
 
-## Coarsest face-neighbor leaf depth per FACE_DIRECTIONS face, snapped to the
-## current topology. -1 means the face is on the world boundary.
-## Balancing guarantees a coarse neighbor is exactly one level coarser.
-func get_face_neighbor_depths(bounds: AABB) -> PackedInt32Array:
+## Coarsest face-neighbor depth per FACE_DIRECTIONS face for a current leaf.
+## Uses the topology grid index instead of six spatial tree traversals.
+func get_face_neighbor_depths(leaf: LodNode) -> PackedInt32Array:
+	var key := _leaf_grid_key(leaf)
+	assert(
+		_leaf_by_grid_key.get(key) == leaf,
+		"Neighbor lookup requested for a leaf outside the current topology."
+	)
+
+	var grid := Vector3i(key.x, key.y, key.z)
+	var depths := PackedInt32Array()
+	depths.resize(6)
+	for face in 6:
+		depths[face] = _coarsest_face_neighbor_depth(grid, leaf.depth, face)
+	return depths
+
+
+## Rebuilds the lookup after balancing is complete. No stale entries or removed
+## leaf references survive a topology change.
+func _rebuild_leaf_lookup() -> void:
+	_leaf_by_grid_key.clear()
+	for leaf: LodNode in _leaves:
+		_leaf_by_grid_key[_leaf_grid_key(leaf)] = leaf
+
+
+## Integer coordinate at the leaf's own depth. Octree bounds are aligned, but
+## rounding makes the float-to-grid conversion explicit.
+func _leaf_grid_key(leaf: LodNode) -> Vector4i:
+	var grid_position := (
+		(leaf.bounds.position - _root.bounds.position) / leaf.bounds.size.x
+	)
+	return Vector4i(
+		roundi(grid_position.x),
+		roundi(grid_position.y),
+		roundi(grid_position.z),
+		leaf.depth
+	)
+
+
+func _has_grid_leaf(grid: Vector3i, depth: int) -> bool:
+	return _leaf_by_grid_key.has(Vector4i(grid.x, grid.y, grid.z, depth))
+
+
+## A balanced face can border a leaf one level coarser, at the same depth,
+## or one level finer. Check those three possibilities in coarsest-first order.
+func _coarsest_face_neighbor_depth(grid: Vector3i, depth: int, face: int) -> int:
+	var direction := FACE_DIRECTIONS[face]
+	var adjacent := grid + direction
+
+	if depth > 0:
+		var coarse := Vector3i(
+			floori(adjacent.x / 2.0),
+			floori(adjacent.y / 2.0),
+			floori(adjacent.z / 2.0)
+		)
+		if _has_grid_leaf(coarse, depth - 1):
+			return depth - 1
+
+	if _has_grid_leaf(adjacent, depth):
+		return depth
+
+	if depth < max_depth:
+		var axis := face >> 1
+		var u := (axis + 1) % 3
+		var v := (axis + 2) % 3
+		for u_offset in 2:
+			for v_offset in 2:
+				var finer := adjacent * 2
+				# Of the neighbor's eight children, four touch this face.
+				finer[axis] += 1 if direction[axis] < 0 else 0
+				finer[u] += u_offset
+				finer[v] += v_offset
+				if _has_grid_leaf(finer, depth + 1):
+					return depth + 1
+
+	return -1  # World boundary.
+
+
+## Independent reference implementation retained for benchmark verification.
+## Production job creation uses get_face_neighbor_depths above.
+func _probe_face_neighbor_depths(bounds: AABB) -> PackedInt32Array:
 	var depths := PackedInt32Array()
 	depths.resize(6)
 	for i in 6:
 		var coarsest := 1 << 30
 		for leaf in _leaves_beyond_face(bounds, FACE_DIRECTIONS[i]):
+			# Negative probes can include the source leaf itself because adding
+			# epsilon back to a large coordinate rounds slightly past its face.
+			if leaf.bounds == bounds:
+				continue
 			coarsest = mini(coarsest, leaf.depth)
 		depths[i] = -1 if coarsest == 1 << 30 else coarsest
 	return depths

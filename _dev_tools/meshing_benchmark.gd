@@ -178,7 +178,7 @@ func _assert_transition_seams_closed() -> void:
 		for fine: LodNode in _octree._leaves:
 			if tested_pairs == 8:
 				break
-			var depths := _octree.get_face_neighbor_depths(fine.bounds)
+			var depths := _octree.get_face_neighbor_depths(fine)
 			if depths[face] != fine.depth - 1:
 				continue
 
@@ -216,7 +216,7 @@ func _assert_transition_seams_closed() -> void:
 			var cells := _builder.cells_per_edge
 			var edge_uses: Dictionary[Vector4i, Vector2i] = {}
 			for source: LodNode in sources:
-				var source_depths := _octree.get_face_neighbor_depths(source.bounds)
+				var source_depths := _octree.get_face_neighbor_depths(source)
 				var source_mask := 0
 				for source_face in 6:
 					if source_depths[source_face] == source.depth - 1:
@@ -429,21 +429,58 @@ func _assert_no_deferred_work_left() -> void:
 ## snapshots: -1 only at the world boundary, coarsest never below leaf.depth-1
 ## (the balance guarantee the mesher relies on), and consistent with probes.
 func _assert_balanced() -> void:
+	assert(
+		_octree._leaf_by_grid_key.size() == _octree._leaves.size(),
+		"Grid lookup size does not match the current leaf count."
+	)
+
 	for leaf: LodNode in _octree._leaves:
-		var snapshot := _octree.get_face_neighbor_depths(leaf.bounds)
+		assert(
+			_octree._leaf_by_grid_key.get(_octree._leaf_grid_key(leaf)) == leaf,
+			"Grid lookup points to the wrong leaf."
+		)
+
+		var snapshot := _octree.get_face_neighbor_depths(leaf)
+		var probed := _octree._probe_face_neighbor_depths(leaf.bounds)
 		assert(snapshot.size() == 6, "Neighbor snapshot must have one entry per face.")
+
 		for i in 6:
 			var direction: Vector3i = LodOctree.FACE_DIRECTIONS[i]
-			var deepest := _octree._finest_leaf_depth_beyond_face(leaf.bounds, direction)
-			assert(deepest <= leaf.depth + 1,
-				"Leaf at depth %d borders a face neighbor at depth %d." % [leaf.depth, deepest])
-			assert((deepest == -1) == (snapshot[i] == -1),
-				"Snapshot disagrees with probes about the world boundary.")
-			assert(snapshot[i] == -1 or snapshot[i] >= leaf.depth - 1,
-				"Snapshot found a neighbor more than one level coarser.")
-			assert(snapshot[i] <= deepest,
-				"Coarsest snapshot depth exceeds the finest probed depth.")
-	print("BALANCE leaves=%d face_neighbors_within_one_level=ok neighbor_snapshots=ok" % _octree._leaves.size())
+			var deepest := -1
+			for neighbor: LodNode in _octree._leaves_beyond_face(leaf.bounds, direction):
+				if neighbor == leaf:
+					continue  # Exclude floating-point self-hits on negative faces.
+				deepest = maxi(deepest, neighbor.depth)
+
+			assert(
+				snapshot[i] == probed[i],
+				"Cached depth mismatch on face %d: cached=%d probed=%d bounds=%s" % [
+					i, snapshot[i], probed[i], str(leaf.bounds),
+				]
+			)
+			assert(
+				deepest <= leaf.depth + 1,
+				"Leaf at depth %d borders a face neighbor at depth %d." % [
+					leaf.depth, deepest,
+				]
+			)
+			assert(
+				(deepest == -1) == (snapshot[i] == -1),
+				"Snapshot disagrees with probes about the world boundary."
+			)
+			assert(
+				snapshot[i] == -1 or snapshot[i] >= leaf.depth - 1,
+				"Snapshot found a neighbor more than one level coarser."
+			)
+			assert(
+				snapshot[i] <= deepest,
+				"Coarsest snapshot depth exceeds the finest probed depth."
+			)
+
+	print(
+		("BALANCE leaves=%d face_neighbors_within_one_level=ok "
+		+ "neighbor_snapshots=ok grid_lookup=exact") % _octree._leaves.size()
+	)
 
 
 func _validate_indexed_arrays(arrays: Array, require_vertices: bool = true, normal_epsilon: float = 0.5) -> void:

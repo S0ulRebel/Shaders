@@ -870,3 +870,79 @@ face orientations from multiple angles, especially LOD edges and corners,
 before deciding whether edge/corner balancing or another correction is needed.
 `level/world.tscn` remains excluded, and this stage remains uncommitted pending
 explicit approval.
+
+---
+
+# Update: 2026-12-06 — grid-indexed neighbor snapshots
+
+## Implementation
+
+- `LodOctree` now maintains `_leaf_by_grid_key: Dictionary[Vector4i, LodNode]`.
+  Each key contains the leaf's integer grid XYZ at its own depth and its depth
+  in `w`. The index is cleared and rebuilt only after an actual split/merge has
+  been fully balanced, before `leaves_changed` is emitted. It therefore holds
+  only current leaves and has no persistent stale-entry invalidation problem.
+- `get_face_neighbor_depths` now accepts a current `LodNode` rather than an
+  `AABB`. For each face it checks the possible coarse, equal-depth, and four
+  fine candidates using dictionary lookups. Face-only 2:1 balancing guarantees
+  that no other neighbor depths are possible. At most 36 candidate lookups are
+  needed per leaf, replacing six spatial tree traversals.
+- `TerrainMeshBuilder._pump_jobs` uses the indexed lookup, but the job contract
+  is unchanged: each worker still receives an immutable six-integer snapshot
+  and derives the same coarse-face mask. Workers never read the index or tree.
+- The original spatial-probe algorithm remains as
+  `_probe_face_neighbor_depths` for independent benchmark verification.
+  Balancing, merge vetoes, LOD selection, meshing, materials, and scene files
+  are unchanged.
+
+## Probe self-hit found during validation
+
+The first exact comparison failed on negative world-boundary faces. Tracing
+showed that the legacy thin AABB probe could include the source leaf itself:
+subtracting and adding epsilon at large coordinates rounds the probe's end
+slightly past the source face. This did not alter coarse-face masks, because
+the source's own depth is never coarser than the source.
+
+The validation oracle now excludes the source leaf, and the benchmark's
+finest-neighbor check does the same. Production balancing and merge probes were
+deliberately left unchanged to keep this stage geometry-neutral. With a
+self-hit-free oracle, every cached depth exactly matches its spatial probe.
+
+## Validation and geometry
+
+Two final complete benchmark runs passed:
+
+- Exact cached/probed depth equality for every leaf and face at all eight
+  validation points, plus grid-index size and identity checks.
+- All existing SDF, balance, deferred-swap, normal, UV, indexed-array, and
+  transition-seam assertions. All six faces again reported `bad_edges=0` with
+  the same 42 sampled non-empty pairs and 3,497 shared-plane edges per run.
+- A separate 600-frame headless scene check completed without script errors.
+- Geometry remained identical at every measured camera position. The origin
+  still produces 2,535 leaves, 380,969 vertices, 689,214 triangles, and
+  19.514 MiB total payload. Cell-scaling geometry is also unchanged.
+
+## Measured performance
+
+| Metric | All-face baseline | Grid-index run 1 | Grid-index run 2 |
+| --- | ---: | ---: | ---: |
+| Octree 200-step mean | 11.41–12.44 ms | 11.14 ms | 11.21 ms |
+| Octree 200-step p95 | 21.52–24.41 ms | 21.42 ms | 20.53 ms |
+| Flight main-thread mean | 11.80–12.44 ms | 11.51 ms | 10.97 ms |
+| Flight main-thread p95 | 29.84–32.15 ms | 26.48 ms | 25.63 ms |
+| Flight worst frame | 44.87–45.12 ms | 35.08 ms | 33.97 ms |
+| Backlog drain after flight | 1.75–1.90 s | 1.89 s | 1.74 s |
+| Origin settle, builder total | 501–508 ms | 146.90 ms | 141.97 ms |
+
+Both passing runs improved flight mean and p95. On two-run averages, flight
+mean fell by 0.87 ms (7.2%) and p95 fell by 4.94 ms (15.9%). The origin
+builder-total reduction is about 71%; this measurement includes the job-pump
+snapshot work that the index replaces. The index rebuild is included in the
+octree timings, whose mean remains near baseline.
+
+These are engineering comparisons with established machine-load variation,
+not controlled benchmarks. Drain time is essentially unchanged. Main-thread
+flight work remains around 11 ms, so further profiling is still required.
+The visual edge/corner check, teleport catch-up, rendered performance, and
+render-chunk capacity recovery remain separate items. This stage is
+uncommitted pending explicit approval.
